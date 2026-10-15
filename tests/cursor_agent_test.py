@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import subprocess
+import time
 from typing import Any
 
 import pytest
@@ -227,3 +228,60 @@ def test_list_models_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     client = CursorAgentClient(binary="cursor")
     with pytest.raises(RuntimeError):
         client.list_models()
+
+
+def test_run_prompt_fires_keepalive_while_waiting_on_stdout(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    class BlockingStdout:
+        def __init__(self) -> None:
+            self._emitted = False
+            self._finished = False
+
+        def readline(self) -> str:
+            if not self._emitted:
+                time.sleep(0.25)
+                self._emitted = True
+                return '{"type":"assistant","message":{"content":[{"type":"text","text":"done"}]}}\n'
+            self._finished = True
+            return ""
+
+    class BlockingPopen:
+        def __init__(self) -> None:
+            self.stdout = BlockingStdout()
+            self.stderr = io.StringIO("")
+            self.returncode = 0
+            self.pid = 555
+
+        def poll(self) -> int | None:
+            return 0 if self.stdout._finished else None
+
+        def wait(self, timeout: int | None = None) -> int:
+            del timeout
+            return self.returncode
+
+        def terminate(self) -> None:
+            self.returncode = 0
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: BlockingPopen())
+    client = CursorAgentClient()
+    keepalives: list[int] = []
+    chunks: list[str] = []
+    _, result = client.run_prompt(
+        chat_id="chat-1",
+        workspace_path=tmp_path,
+        prompt="long task",
+        model="auto",
+        timeout_seconds=0,
+        keepalive_seconds=0.05,  # type: ignore[arg-type]
+        on_assistant_chunk=chunks.append,
+        on_keepalive=lambda: keepalives.append(1),
+    )
+    assert result.status == "completed"
+    assert chunks == ["done"]
+    assert len(keepalives) >= 1
+

@@ -48,3 +48,20 @@ def test_missing_required_variables_raises(
     monkeypatch.delenv("SLACK_APP_TOKEN", raising=False)
     with pytest.raises(ValueError):
         load_config(dotenv_path=env_file)
+
+
+def test_load_config_defaults_disable_timeout_and_set_5min_keepalive(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "SLACK_BOT_TOKEN=xoxb-test\nSLACK_APP_TOKEN=xapp-test\n",
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("SLACKSOR_SESSION_TIMEOUT_SECONDS", raising=False)
+    monkeypatch.delenv("SLACKSOR_KEEPALIVE_SECONDS", raising=False)
+    config = load_config(dotenv_path=env_file)
+    assert config.session_timeout_seconds == 0
+    assert config.keepalive_seconds == 300
+

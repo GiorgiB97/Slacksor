@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import re
 import signal
 import subprocess
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -181,6 +183,24 @@ class CursorAgentClient:
         started = time.monotonic()
         next_keepalive = started + keepalive_seconds
 
+        assert process.stdout is not None
+        stdout = process.stdout
+        line_queue: queue.Queue[str | None] = queue.Queue()
+
+        def _read_stdout() -> None:
+            try:
+                while True:
+                    raw_line = stdout.readline()
+                    if not raw_line:
+                        break
+                    line_queue.put(raw_line)
+            finally:
+                line_queue.put(None)
+
+        reader_thread = threading.Thread(target=_read_stdout, daemon=True)
+        reader_thread.start()
+        eof_reached = False
+
         try:
             while True:
                 now = time.monotonic()
@@ -193,12 +213,21 @@ class CursorAgentClient:
                     on_keepalive()
                     next_keepalive = now + keepalive_seconds
 
-                assert process.stdout is not None
-                line = process.stdout.readline()
-                if not line:
+                if eof_reached:
                     if process.poll() is not None:
                         break
-                    time.sleep(0.1)
+                    time.sleep(0.05)
+                    continue
+
+                try:
+                    line = line_queue.get(timeout=0.1)
+                except queue.Empty:
+                    continue
+
+                if line is None:
+                    eof_reached = True
+                    if process.poll() is not None:
+                        break
                     continue
 
                 clean_line = ANSI_ESCAPE_RE.sub("", line).strip()

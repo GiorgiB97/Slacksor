@@ -117,13 +117,13 @@ ensure_env() {
 
   if [[ -z "$timeout_seconds" ]]; then
     missing_any="true"
-    prompt_value "SLACKSOR_SESSION_TIMEOUT_SECONDS" "300"
+    prompt_value "SLACKSOR_SESSION_TIMEOUT_SECONDS" "0"
     timeout_seconds="$PROMPT_RESULT"
   fi
 
   if [[ -z "$keepalive_seconds" ]]; then
     missing_any="true"
-    prompt_value "SLACKSOR_KEEPALIVE_SECONDS" "30"
+    prompt_value "SLACKSOR_KEEPALIVE_SECONDS" "300"
     keepalive_seconds="$PROMPT_RESULT"
   fi
 

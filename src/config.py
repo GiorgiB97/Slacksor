@@ -40,8 +40,8 @@ def load_config(dotenv_path: Path | None = None) -> AppConfig:
         load_dotenv()
 
     db_path = Path(os.getenv("SLACKSOR_DB_PATH", "slacksor.db")).expanduser().resolve()
-    session_timeout_seconds = int(os.getenv("SLACKSOR_SESSION_TIMEOUT_SECONDS", "300"))
-    keepalive_seconds = int(os.getenv("SLACKSOR_KEEPALIVE_SECONDS", "30"))
+    session_timeout_seconds = int(os.getenv("SLACKSOR_SESSION_TIMEOUT_SECONDS", "0"))
+    keepalive_seconds = int(os.getenv("SLACKSOR_KEEPALIVE_SECONDS", "300"))
     post_chunk_size = int(os.getenv("SLACKSOR_POST_CHUNK_SIZE", "3500"))
     polling_interval_seconds = float(os.getenv("SLACKSOR_POLLING_INTERVAL_SECONDS", "1.0"))
     enable_ide_transcript_mirror = _parse_bool_env(

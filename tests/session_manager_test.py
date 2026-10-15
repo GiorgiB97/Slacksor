@@ -8,6 +8,7 @@ from cursor_agent import AgentRunResult
 from db import Database
 from session_manager import (
     AGENT_OUTPUT_COMPLETED_MARKER,
+    KEEPALIVE_MESSAGE,
     ActiveProcess,
     SessionManager,
     _format_for_slack,
@@ -378,3 +379,41 @@ def test_handle_message_uses_hook_mapped_chat_id(database: Database, app_config:
     _wait_until(_done)
     assert cursor.created == 0
     assert cursor.last_run_chat_id == "ide-chat-1"
+
+
+def test_handle_message_posts_keepalive_check_in(database: Database, app_config: AppConfig) -> None:
+    class SlowCursor(FakeCursor):
+        def run_prompt(
+            self,
+            chat_id: str,
+            workspace_path,
+            prompt: str,
+            model: str,
+            timeout_seconds: int,
+            keepalive_seconds: int,
+            on_assistant_chunk,
+            on_keepalive,
+            on_process_started,
+        ):
+            self.last_run_chat_id = chat_id
+            self.last_run_prompt = prompt
+            del workspace_path, model, timeout_seconds, keepalive_seconds
+            on_process_started(101)
+            assert on_keepalive is not None
+            on_keepalive()
+            on_assistant_chunk("finished")
+            return 101, FakeResult(status="completed")
+
+    database.add_project("/tmp/proj", "proj", "C1")
+    slack = FakeSlack()
+    cursor = SlowCursor()
+    manager = SessionManager(database, cursor, slack, app_config, logger=lambda _: None)
+    manager.handle_message("/tmp/proj", "C1", "100.1", "100.1", "long task")
+
+    def _done() -> bool:
+        rows = database.list_sessions()
+        return bool(rows) and rows[0]["status"] == "completed"
+
+    _wait_until(_done)
+    assert ("C1", KEEPALIVE_MESSAGE, "100.1") in slack.posts
+

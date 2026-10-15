@@ -13,6 +13,7 @@ from db import Database
 
 
 STOPPED_MESSAGE = "Agent stopped."
+KEEPALIVE_MESSAGE = "I'm still working on it..."
 
 # Posted to the Slack thread when a Cursor agent run completes successfully (not for !shell or bridge shortcuts).
 AGENT_OUTPUT_COMPLETED_MARKER = "=== Agent output completed ==="
@@ -318,6 +319,16 @@ class SessionManager:
                 posted.append(chunk)
                 self._slack.post_message(channel_id, chunk, thread_ts=thread_ts)
 
+        def on_keepalive() -> None:
+            try:
+                self._slack.post_message(
+                    channel_id,
+                    KEEPALIVE_MESSAGE,
+                    thread_ts=thread_ts,
+                )
+            except Exception as exc:
+                self._logger(f"Keepalive post failed: {exc}")
+
         def on_process_started(pid: int) -> None:
             with self._lock:
                 self._active_by_workspace[workspace_path] = ActiveProcess(
@@ -344,7 +355,7 @@ class SessionManager:
                 timeout_seconds=self._config.session_timeout_seconds,
                 keepalive_seconds=self._config.keepalive_seconds,
                 on_assistant_chunk=on_chunk,
-                on_keepalive=None,
+                on_keepalive=on_keepalive,
                 on_process_started=on_process_started,
             )
             self._db.mark_session_status(session_id=session_id, status=result.status)
