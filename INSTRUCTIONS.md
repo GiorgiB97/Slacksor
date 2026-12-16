@@ -3,7 +3,7 @@
 ## Prerequisites
 
 - Python 3.11+
-- `cursor` CLI installed and authenticated
+- Grok Build CLI 2.x or legacy Cursor installed and authenticated
 - Slack workspace where you can create/install apps
 
 ## Create The Slack App
@@ -59,7 +59,7 @@ The dashboard requires Textual 8 or later. If you have an older installation, ru
 
 ### Try the dashboard offline
 
-Run `./start.sh demo` or `python src/slacksor.py demo`. The demo uses an in-memory database and simulated channels and agents. It runs without tokens, a Cursor installation or changes to your hook configuration. You can test adding projects, switching models, stopping sample agents and clearing history. All demo changes disappear on exit.
+Run `./start.sh demo` or `python src/slacksor.py demo`. The demo uses an in-memory database and simulated channels and agents. It runs without tokens, an agent installation or changes to your hook configuration. You can test adding projects, switching models, stopping sample agents and clearing history. All demo changes disappear on exit.
 
 ## Configure Environment
 
@@ -129,7 +129,7 @@ python src/slacksor.py clear-db --all
 
 ## Bridge Commands (Slack)
 
-These commands are intercepted by slacksor and not sent to Cursor Agent:
+Slacksor handles these commands locally before sending prompts to the agent.
 
 - `help` -- show bridge capabilities and usage
 - `ping` -- check bridge status, uptime, and queue depth
@@ -182,19 +182,15 @@ Narrow terminals stack the panels. Below 17 rows, use `Tab` or the number keys t
 - `xoxb` bot token: Slack App -> **OAuth & Permissions** -> **Install to Workspace** -> Bot User OAuth Token
 - `xapp` app token: Slack App -> **Socket Mode** -> **App-Level Tokens** (scope `connections:write`)
 
-## Cursor Agent Authentication
+## Agent authentication
 
-Slacksor requires the `cursor` CLI to be logged in. Authentication is verified on startup before any Slack listener begins.
+The dashboard, headless mode and `start.sh` all check the selected CLI before connecting to Slack. This version runs a single CLI for all mapped projects. It does not apply the multi-CLI branch’s profile policy or owner restrictions. Use only trusted channels, since the existing `!` handler runs shell commands directly.
 
-**Starting via `start.sh`:** The script runs `cursor agent models` to check auth. If it fails, `cursor agent` is launched interactively so you can press a key, complete login in your browser, and then exit (`q` or Ctrl+C). The script re-checks auth before continuing.
+After the [Grok Build upgrade](https://docs.grok.com/build/whats-new), run `grok whoami` to check your login. If signed out, run `grok login`. Slacksor checks the JSON login status independently of the `grok models` list. It looks for `~/.local/bin/grok` and then `grok` on PATH. Set `SLACKSOR_GROK_BIN` to select a custom executable.
 
-**Starting via `python src/slacksor.py` directly:** If the CLI is not authenticated, slacksor logs the error and exits. Run `cursor agent` in a terminal, complete the login flow, and restart slacksor.
+A saved model such as `grok-4.7-high-fast` runs as `grok-4.7` with high reasoning effort. Grok Build 2.0.21 has no equivalent CLI fast switch. Select a current ID with **m** or send `model auto` to use Grok’s default. Grok requests the workspace sandbox for projects and read-only mode for home. Tools that require interactive approval may be declined.
 
-**Auth expires while slacksor is running:** If authentication lapses mid-session, any new message sent to Slack will receive a lock reaction and an error reply:
-
-> Cursor Agent is not authenticated. Run `cursor agent` in a terminal to log in, then retry your message.
-
-Open any terminal, run `cursor agent`, follow the authentication process, and retry your message.
+If Grok is absent or you set only `SLACKSOR_CURSOR_BIN`, Slacksor uses the legacy `cursor agent` CLI. Authentication failures stop startup without switching accounts or launching an interactive login.
 
 ## Optional Auto Start (macOS launchd)
 

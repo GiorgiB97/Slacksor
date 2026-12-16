@@ -15,7 +15,8 @@ from slack_sdk import WebClient
 
 from config import AppConfig, load_config
 from cursor_hooks_sync import CursorHookEventWatcher, ensure_cursor_hook_files
-from cursor_agent import CursorAgentClient, CursorBinaryNotFoundError, cursor_cli_binary_from_env
+from cursor_agent import CursorBinaryNotFoundError
+from grok_agent import GrokAgentClient, local_agent
 from db import Database
 from keep_awake import create_inhibitor
 from bridge_commands import (
@@ -96,7 +97,7 @@ class RuntimeController(DashboardController):
                     status=str(row["status"]),
                     pid=row["pid"],
                     queued=row.get("queued", 0),
-                    chat_id=row["cursor_chat_id"],
+                    chat_id=row.get("grok_session_id") or row["cursor_chat_id"],
                     thread_ts=row["thread_ts"],
                 )
             )
@@ -213,10 +214,12 @@ class SlacksorRuntime:
         self.config = config
         self.logger = logger
         self._ui_log_sink: Callable[[str], None] | None = None
-        self.db = Database(config.db_path)
+        self.cursor = local_agent()
+        self.db = Database(
+            config.db_path, model_cache_prefix="grok_" if isinstance(self.cursor, GrokAgentClient) else ""
+        )
         self.web = WebClient(token=config.slack_bot_token)
         self.slack_adapter = SlackClientAdapter(self.web, logger=self._emit_log)
-        self.cursor = CursorAgentClient(binary=cursor_cli_binary_from_env())
         self.sessions = SessionManager(
             db=self.db,
             cursor_client=self.cursor,
@@ -317,24 +320,24 @@ class SlacksorRuntime:
             if self._socket_handler is not None and hasattr(self._socket_handler, "close"):
                 cleanup.callback(self._socket_handler.close)
 
-    def ensure_cursor_auth(self) -> None:
-        self._emit_log("Checking Cursor Agent authentication...")
+    def ensure_agent_auth(self) -> None:
+        self._emit_log(f"Checking {self.cursor.label} authentication...")
         try:
             ok = self.cursor.check_auth()
-        except CursorBinaryNotFoundError as exc:
+        except (CursorBinaryNotFoundError, RuntimeError) as exc:
             self._emit_log(str(exc))
             raise SystemExit(1) from exc
         if ok:
-            self._emit_log("Cursor Agent authenticated")
+            self._emit_log(f"{self.cursor.label} authenticated")
             return
         self._emit_log(
-            "Cursor Agent is NOT authenticated. "
-            "Run 'cursor agent' in a terminal to log in, then restart slacksor."
+            f"{self.cursor.label} is not authenticated. "
+            f"Run '{self.cursor.login_command}' in a terminal to log in, then restart slacksor."
         )
         raise SystemExit(1)
 
     def serve_forever(self) -> None:
-        self.ensure_cursor_auth()
+        self.ensure_agent_auth()
         self.sessions.recover_orphans()
         self.start_listener()
         self.maybe_start_cursor_hooks_sync()
@@ -480,7 +483,7 @@ def main() -> None:
         return
 
     runtime.set_ui_log_sink(controller.push_runtime_log)
-    runtime.ensure_cursor_auth()
+    runtime.ensure_agent_auth()
     runtime.sessions.recover_orphans()
     runtime.start_listener()
     runtime.maybe_start_cursor_hooks_sync()

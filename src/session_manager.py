@@ -11,12 +11,13 @@ from typing import Callable, Protocol
 from config import AppConfig
 from cursor_agent import AgentRunResult, CursorAgentClient
 from db import Database
+from grok_agent import GrokAgentClient
 
 
 STOPPED_MESSAGE = "Agent stopped."
 KEEPALIVE_MESSAGE = "I'm still working on it..."
 
-# Posted to the Slack thread when a Cursor agent run completes successfully (not for !shell or bridge shortcuts).
+# Posted to the Slack thread after a successful agent run.
 AGENT_OUTPUT_COMPLETED_MARKER = "=== Agent output completed ==="
 
 
@@ -53,13 +54,14 @@ class SessionManager:
     def __init__(
         self,
         db: Database,
-        cursor_client: CursorAgentClient,
+        cursor_client: CursorAgentClient | GrokAgentClient,
         slack: SlackPoster,
         config: AppConfig,
         logger: Callable[[str], None],
     ) -> None:
         self._db = db
         self._cursor = cursor_client
+        self._grok = isinstance(cursor_client, GrokAgentClient)
         self._slack = slack
         self._config = config
         self._logger = logger
@@ -77,7 +79,7 @@ class SessionManager:
             if pid > 0:
                 try:
                     self._cursor.terminate_process(pid)
-                    self._logger(f"Killed orphaned cursor process pid={pid}")
+                    self._logger(f"Killed orphaned agent process pid={pid}")
                 except Exception as exc:
                     self._logger(f"Failed to terminate pid={pid}: {exc}")
             self._db.mark_session_status(session_id, "idle")
@@ -86,7 +88,7 @@ class SessionManager:
         return self._db.list_sessions()
 
     def list_live_sessions(self) -> list[dict]:
-        """Include reservations that do not yet have a Cursor PID or a database row."""
+        """Include reservations that do not yet have an agent PID or a database row."""
         with self._lock:
             rows = self._db.list_running_sessions()
             for active in self._active_by_workspace.values():
@@ -215,15 +217,19 @@ class SessionManager:
                     row = self._db.get_hook_conversation_by_thread(
                         msg.workspace_path, msg.channel_id, msg.thread_ts
                     )
-            chat_id = row.get("cursor_chat_id") if row else None
-            if not chat_id:
-                chat_id = self._cursor.create_chat(workspace_path=Path(msg.workspace_path))
+            cursor_id = (row or {}).get("cursor_chat_id") or ""
+            if self._grok:
+                # Grok creates its session on the first prompt. Never resume a Cursor IDE UUID.
+                chat_id = (row or {}).get("grok_session_id") or ""
+            else:
+                cursor_id = cursor_id or self._cursor.create_chat(workspace_path=Path(msg.workspace_path))
+                chat_id = cursor_id
             with self._lock:
                 if active.cancelled or self._shutdown:
                     return
                 if not row or "id" not in row:
                     row = self._db.get_or_create_session(
-                        msg.workspace_path, msg.channel_id, msg.thread_ts, chat_id
+                        msg.workspace_path, msg.channel_id, msg.thread_ts, cursor_id
                     )
                 active.session_id = int(row["id"])
                 model = msg.model_override or self._db.get_default_model()
@@ -238,7 +244,7 @@ class SessionManager:
                 self._logger(f"Chat launch failed for {msg.workspace_path}: {exc}")
                 self._slack.post_message(
                     msg.channel_id,
-                    f"Could not start Cursor agent chat: {exc}",
+                    f"Could not start {'Grok' if self._grok else 'Cursor agent'} chat: {exc}",
                     thread_ts=msg.thread_ts,
                 )
 
@@ -282,7 +288,7 @@ class SessionManager:
         posted = 0
         outcome = "failed"
         suppress_streaming_to_slack = (
-            self._config.enable_ide_transcript_mirror and not self._config.enable_cursor_hooks_sync
+            not self._grok and self._config.enable_ide_transcript_mirror and not self._config.enable_cursor_hooks_sync
         )
 
         def on_chunk(text: str) -> None:
@@ -339,7 +345,10 @@ class SessionManager:
                     return
                 outcome = result.status
                 status = "failed" if outcome == "auth_required" else outcome
-                self._db.mark_session_status(session_id=session_id, status=status)
+                self._db.mark_session_status(
+                    session_id=session_id, status=status,
+                    grok_session_id=result.grok_session_id if self._grok and status == "completed" else None,
+                )
                 _store_token_usage(self._db, session_id, result)
             if result.status == "completed":
                 self._slack.add_reaction(channel_id, message_ts, "white_check_mark")
@@ -360,13 +369,13 @@ class SessionManager:
                 self._slack.add_reaction(channel_id, message_ts, "lock")
                 self._slack.post_message(
                     channel_id,
-                    "Cursor Agent is not authenticated. "
-                    "Run `cursor agent` in a terminal to log in, then retry your message.",
+                    "Grok is not authenticated. Run `grok login` locally and retry."
+                    if self._grok else "Cursor Agent is not authenticated. Run `cursor agent` locally and retry.",
                     thread_ts=thread_ts,
                 )
             else:
                 self._slack.add_reaction(channel_id, message_ts, "x")
-                error_text = result.stderr or "cursor agent failed."
+                error_text = result.stderr or "Agent failed."
                 self._slack.post_message(channel_id, error_text, thread_ts=thread_ts)
         except Exception as exc:
             with self._lock:

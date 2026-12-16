@@ -73,8 +73,9 @@ ON sessions(workspace_path, is_active, status);
 
 
 class Database:
-    def __init__(self, db_path: Path) -> None:
+    def __init__(self, db_path: Path, *, model_cache_prefix: str = "") -> None:
         self.db_path = db_path
+        self._model_cache_prefix = model_cache_prefix
         self._lock = threading.Lock()
         self._connection = sqlite3.connect(db_path, check_same_thread=False)
         self._connection.row_factory = sqlite3.Row
@@ -101,7 +102,7 @@ class Database:
             self._connection.commit()
             self._ensure_project_model_override_column()
             self._ensure_hook_conversation_cursor_chat_id_column()
-            self._ensure_session_token_columns()
+            self._ensure_session_columns()
             self._connection.execute(
                 """
                 INSERT OR IGNORE INTO settings(key, value)
@@ -124,9 +125,11 @@ class Database:
             return
         self._connection.execute("ALTER TABLE hook_conversations ADD COLUMN cursor_chat_id TEXT")
 
-    def _ensure_session_token_columns(self) -> None:
+    def _ensure_session_columns(self) -> None:
         cursor = self._connection.execute("PRAGMA table_info(sessions)")
         columns = [str(row[1]) for row in cursor.fetchall()]
+        if "grok_session_id" not in columns:
+            self._connection.execute("ALTER TABLE sessions ADD COLUMN grok_session_id TEXT")
         for col in ("prompt_tokens", "completion_tokens", "total_tokens"):
             if col not in columns:
                 self._connection.execute(f"ALTER TABLE sessions ADD COLUMN {col} INTEGER DEFAULT 0")
@@ -348,15 +351,16 @@ class Database:
             )
             self._connection.commit()
 
-    def mark_session_status(self, session_id: int, status: str) -> None:
+    def mark_session_status(self, session_id: int, status: str, *, grok_session_id: str | None = None) -> None:
         with self._lock:
             self._connection.execute(
                 """
                 UPDATE sessions
-                SET status=?, is_active=0, pid=NULL, last_active_at=CURRENT_TIMESTAMP
+                SET status=?, is_active=0, pid=NULL, last_active_at=CURRENT_TIMESTAMP,
+                    grok_session_id=COALESCE(?, grok_session_id)
                 WHERE id=?
                 """,
-                (status, session_id),
+                (status, grok_session_id, session_id),
             )
             self._connection.commit()
 
@@ -538,8 +542,8 @@ class Database:
         include_expired: bool = False,
         now_ts: float | None = None,
     ) -> list[str] | None:
-        raw_options = self.get_setting("model_options_json")
-        raw_expires_at = self.get_setting("model_options_expires_at")
+        raw_options = self.get_setting(self._model_cache_prefix + "model_options_json")
+        raw_expires_at = self.get_setting(self._model_cache_prefix + "model_options_expires_at")
         if raw_options is None or raw_expires_at is None:
             return None
         try:
@@ -623,5 +627,5 @@ class Database:
             return
         current_ts = now_ts if now_ts is not None else time.time()
         expires_at = current_ts + max(ttl_seconds, 1)
-        self.set_setting("model_options_json", json.dumps(options))
-        self.set_setting("model_options_expires_at", str(expires_at))
+        self.set_setting(self._model_cache_prefix + "model_options_json", json.dumps(options))
+        self.set_setting(self._model_cache_prefix + "model_options_expires_at", str(expires_at))

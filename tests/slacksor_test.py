@@ -186,7 +186,7 @@ def test_main_command_routes(monkeypatch, tmp_path: Path) -> None:
         def is_connected(self) -> bool:
             return self.started
 
-        def ensure_cursor_auth(self) -> None:
+        def ensure_agent_auth(self) -> None:
             self.authenticated = True
 
         def start_listener(self) -> None:

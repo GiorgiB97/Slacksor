@@ -47,6 +47,7 @@ class AgentRunResult:
     result_payload: dict[str, Any] | None = None
     stderr: str = ""
     exit_code: int | None = None
+    grok_session_id: str | None = None
 
 
 def process_exists(pid: int) -> bool:
@@ -59,10 +60,187 @@ def process_exists(pid: int) -> bool:
     return True
 
 
-class CursorAgentClient:
-    def __init__(self, binary: str = "cursor") -> None:
-        self.binary = binary
+class StreamingAgentClient:
+    default_binary: str
+    label: str
+    login_command: str
+
+    def __init__(self, binary: str | None = None) -> None:
+        self.binary = binary or self.default_binary
         self._active: dict[int, subprocess.Popen[str]] = {}
+
+    def _stream(
+        self,
+        process: subprocess.Popen[str],
+        timeout_seconds: int,
+        keepalive_seconds: int,
+        on_assistant_chunk: AssistantChunkCallback,
+        on_keepalive: KeepaliveCallback | None,
+        on_process_started: ProcessStartedCallback | None,
+        *,
+        grok_session_id: str | None = None,
+    ) -> tuple[int, AgentRunResult]:
+        self._active[process.pid] = process
+
+        chunks: list[str] = []
+        result_payload: dict[str, Any] | None = None
+        timed_out = False
+        auth_required = False
+        started = time.monotonic()
+        next_keepalive = started + keepalive_seconds
+
+        assert process.stdout is not None
+        stdout = process.stdout
+        line_queue: queue.Queue[str | None] = queue.Queue()
+
+        def _read_stdout() -> None:
+            try:
+                while True:
+                    raw_line = stdout.readline()
+                    if not raw_line:
+                        break
+                    line_queue.put(raw_line)
+            finally:
+                line_queue.put(None)
+
+        reader_thread = threading.Thread(target=_read_stdout, daemon=True)
+        reader_thread.start()
+        eof_reached = False
+
+        try:
+            if on_process_started is not None:
+                on_process_started(process.pid)
+            while True:
+                now = time.monotonic()
+                if timeout_seconds > 0 and now - started > timeout_seconds:
+                    timed_out = True
+                    self.terminate_process(process.pid)
+                    break
+
+                if on_keepalive is not None and keepalive_seconds > 0 and now >= next_keepalive:
+                    on_keepalive()
+                    next_keepalive = now + keepalive_seconds
+
+                if eof_reached:
+                    if process.poll() is not None:
+                        break
+                    time.sleep(0.05)
+                    continue
+
+                try:
+                    line = line_queue.get(timeout=0.1)
+                except queue.Empty:
+                    continue
+
+                if line is None:
+                    eof_reached = True
+                    if process.poll() is not None:
+                        break
+                    continue
+
+                clean_line = ANSI_ESCAPE_RE.sub("", line).strip()
+                if not grok_session_id and AUTH_PROMPT_PATTERN in clean_line:
+                    auth_required = True
+                    self.terminate_process(process.pid)
+                    break
+
+                parsed = _parse_event_line(line)
+                if parsed is None:
+                    continue
+
+                if grok_session_id and parsed.get("type") in ("system", "assistant", "result"):
+                    for key in ("session_id", "sessionId"):
+                        if parsed.get(key) and parsed[key] != grok_session_id:
+                            raise RuntimeError("Unexpected Grok session ID. Start a new thread.")
+                if parsed.get("type") == "assistant":
+                    message_text = _extract_assistant_text(parsed)
+                    if message_text:
+                        chunks.append(message_text)
+                        on_assistant_chunk(message_text)
+                elif parsed.get("type") == "error" and grok_session_id:
+                    raise RuntimeError("Grok returned an error. Check the model and login locally.")
+                elif parsed.get("type") == "result":
+                    result_payload = parsed
+
+            process.wait(timeout=2)
+        finally:
+            if process.poll() is None:
+                self.terminate_process(process.pid)
+            self._active.pop(process.pid, None)
+
+        stderr = ""
+        if process.stderr is not None:
+            stderr = process.stderr.read().strip()
+
+        if auth_required:
+            return process.pid, AgentRunResult(
+                status="auth_required",
+                assistant_messages=chunks,
+                stderr=f"{self.label} is not authenticated. Run `{self.login_command}` locally.",
+                exit_code=process.returncode,
+            )
+        if timed_out:
+            return process.pid, AgentRunResult(
+                status="timeout",
+                assistant_messages=chunks,
+                result_payload=result_payload,
+                stderr=stderr,
+                exit_code=process.returncode,
+            )
+        if process.returncode != 0:
+            return process.pid, AgentRunResult(
+                status="failed",
+                assistant_messages=chunks,
+                result_payload=result_payload,
+                stderr=stderr,
+                exit_code=process.returncode,
+            )
+        if grok_session_id:
+            if (
+                not result_payload
+                or result_payload.get("is_error")
+                or result_payload.get("subtype", "success") != "success"
+            ):
+                return process.pid, AgentRunResult(status="failed", assistant_messages=chunks)
+            final = result_payload.get("result")
+            if not chunks and isinstance(final, str) and final.strip():
+                chunks.append(final)
+                on_assistant_chunk(final)
+        elif result_payload and result_payload.get("is_error"):
+            return process.pid, AgentRunResult(
+                status="failed",
+                assistant_messages=chunks,
+                result_payload=result_payload,
+                stderr=str(result_payload.get("result", "")),
+                exit_code=process.returncode,
+            )
+        return process.pid, AgentRunResult(
+            status="completed",
+            grok_session_id=grok_session_id,
+            assistant_messages=chunks,
+            result_payload=result_payload,
+            stderr=stderr,
+            exit_code=process.returncode,
+        )
+
+    def terminate_process(self, pid: int) -> None:
+        process = self._active.get(pid)
+        if process is not None and process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=3)
+            return
+        if process_exists(pid):
+            os.kill(pid, signal.SIGTERM)
+
+
+class CursorAgentClient(StreamingAgentClient):
+    default_binary = "cursor"
+    label = "Cursor Agent"
+    login_command = "cursor agent"
 
     def check_auth(self, timeout_seconds: int = 15) -> bool:
         """Return True if the cursor agent CLI is authenticated."""
@@ -172,142 +350,9 @@ class CursorAgentClient:
             )
         except FileNotFoundError as exc:
             raise CursorBinaryNotFoundError(_cursor_binary_missing_message(self.binary)) from exc
-        self._active[process.pid] = process
-        if on_process_started is not None:
-            on_process_started(process.pid)
-
-        chunks: list[str] = []
-        result_payload: dict[str, Any] | None = None
-        timed_out = False
-        auth_required = False
-        started = time.monotonic()
-        next_keepalive = started + keepalive_seconds
-
-        assert process.stdout is not None
-        stdout = process.stdout
-        line_queue: queue.Queue[str | None] = queue.Queue()
-
-        def _read_stdout() -> None:
-            try:
-                while True:
-                    raw_line = stdout.readline()
-                    if not raw_line:
-                        break
-                    line_queue.put(raw_line)
-            finally:
-                line_queue.put(None)
-
-        reader_thread = threading.Thread(target=_read_stdout, daemon=True)
-        reader_thread.start()
-        eof_reached = False
-
-        try:
-            while True:
-                now = time.monotonic()
-                if timeout_seconds > 0 and now - started > timeout_seconds:
-                    timed_out = True
-                    self.terminate_process(process.pid)
-                    break
-
-                if on_keepalive is not None and keepalive_seconds > 0 and now >= next_keepalive:
-                    on_keepalive()
-                    next_keepalive = now + keepalive_seconds
-
-                if eof_reached:
-                    if process.poll() is not None:
-                        break
-                    time.sleep(0.05)
-                    continue
-
-                try:
-                    line = line_queue.get(timeout=0.1)
-                except queue.Empty:
-                    continue
-
-                if line is None:
-                    eof_reached = True
-                    if process.poll() is not None:
-                        break
-                    continue
-
-                clean_line = ANSI_ESCAPE_RE.sub("", line).strip()
-                if AUTH_PROMPT_PATTERN in clean_line:
-                    auth_required = True
-                    self.terminate_process(process.pid)
-                    break
-
-                parsed = _parse_event_line(line)
-                if parsed is None:
-                    continue
-
-                if parsed.get("type") == "assistant":
-                    message_text = _extract_assistant_text(parsed)
-                    if message_text:
-                        chunks.append(message_text)
-                        on_assistant_chunk(message_text)
-                elif parsed.get("type") == "result":
-                    result_payload = parsed
-
-            process.wait(timeout=2)
-        finally:
-            self._active.pop(process.pid, None)
-
-        stderr = ""
-        if process.stderr is not None:
-            stderr = process.stderr.read().strip()
-
-        if auth_required:
-            return process.pid, AgentRunResult(
-                status="auth_required",
-                assistant_messages=chunks,
-                stderr="Cursor Agent is not authenticated. "
-                "Run `cursor agent` in a terminal to log in.",
-                exit_code=process.returncode,
-            )
-        if timed_out:
-            return process.pid, AgentRunResult(
-                status="timeout",
-                assistant_messages=chunks,
-                result_payload=result_payload,
-                stderr=stderr,
-                exit_code=process.returncode,
-            )
-        if process.returncode != 0:
-            return process.pid, AgentRunResult(
-                status="failed",
-                assistant_messages=chunks,
-                result_payload=result_payload,
-                stderr=stderr,
-                exit_code=process.returncode,
-            )
-        if result_payload and result_payload.get("is_error"):
-            return process.pid, AgentRunResult(
-                status="failed",
-                assistant_messages=chunks,
-                result_payload=result_payload,
-                stderr=str(result_payload.get("result", "")),
-                exit_code=process.returncode,
-            )
-        return process.pid, AgentRunResult(
-            status="completed",
-            assistant_messages=chunks,
-            result_payload=result_payload,
-            stderr=stderr,
-            exit_code=process.returncode,
+        return self._stream(
+            process, timeout_seconds, keepalive_seconds, on_assistant_chunk, on_keepalive, on_process_started
         )
-
-    def terminate_process(self, pid: int) -> None:
-        process = self._active.get(pid)
-        if process is not None and process.poll() is None:
-            process.terminate()
-            try:
-                process.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=3)
-            return
-        if process_exists(pid):
-            os.kill(pid, signal.SIGTERM)
 
 
 def _parse_event_line(line: str) -> dict[str, Any] | None:
@@ -325,7 +370,7 @@ def _parse_event_line(line: str) -> dict[str, Any] | None:
 
 def _extract_assistant_text(event: dict[str, Any]) -> str:
     message = event.get("message")
-    if not isinstance(message, dict):
+    if not isinstance(message, dict) or message.get("role", "assistant") != "assistant":
         return ""
     content = message.get("content")
     if not isinstance(content, list):

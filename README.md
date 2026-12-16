@@ -5,8 +5,8 @@
 <h1 align="center">Slacksor</h1>
 
 <p align="center">
-  A local Python bridge between Slack and the <code>cursor agent</code> CLI.<br/>
-  Send a message in Slack, get a full Cursor Agent response back in the same thread.
+  A local Python bridge between Slack and Grok Build or legacy Cursor.<br/>
+  Send a message in Slack and get the agent’s response in the same thread.
 </p>
 
 ---
@@ -21,7 +21,9 @@ Use `./start.sh` for the live bridge. Press `a` to map a directory to a channel,
 
 ## How It Works
 
-Slacksor maps local workspace paths to Slack channels. When a message arrives in a mapped channel, it spawns a headless `cursor agent` subprocess, streams the output, and posts the result back into the Slack thread.
+Slacksor maps local workspace paths to Slack channels. It uses one [local CLI](INSTRUCTIONS.md#agent-authentication) for all mappings. When a prompt arrives, Slacksor starts the agent in the mapped directory and streams its response into the Slack thread.
+
+**After a Cursor CLI upgrade**, Slacksor detects `~/.local/bin/grok` automatically. Check `grok whoami` and use `grok login` if signed out. Existing Cursor chat IDs stay in SQLite. Grok starts its own session on the first reply and resumes it on subsequent turns.
 
 - **Slack Socket Mode** -- no public URL or webhook needed
 - **Thread-based sessions** -- top-level message starts a new chat, replies resume it via `--resume <chat_id>`
@@ -31,7 +33,7 @@ Slacksor maps local workspace paths to Slack channels. When a message arrives in
 
 ## Features
 
-- Spawn `cursor agent` headlessly with `--print --output-format stream-json`
+- Run Grok Build or legacy Cursor headlessly with `--output-format stream-json`
 - Chunked Slack output with Markdown formatting
 - Completion reaction on thread root
 - Auto-install Cursor user hooks (`beforeSubmitPrompt`, `afterAgentResponse`) for IDE sync
@@ -94,7 +96,7 @@ For full setup instructions (Slack app creation, required scopes, Socket Mode, a
 ## Architecture
 
 ```
-Slack Channel  <--Socket Mode-->  Slacksor  <--subprocess-->  cursor agent CLI
+Slack Channel  <--Socket Mode-->  Slacksor  <--subprocess-->  Grok Build or Cursor
                                      |
                                   SQLite DB
                                 (projects, sessions,
@@ -103,7 +105,7 @@ Slack Channel  <--Socket Mode-->  Slacksor  <--subprocess-->  cursor agent CLI
 
 **Data model:**
 - `projects` -- workspace path to Slack channel mapping
-- `sessions` -- thread to `cursor_chat_id` mapping, status, pid
+- `sessions` -- thread to `grok_session_id` and `cursor_chat_id` mappings, status, pid
 - `transcript_sync` -- IDE transcript file checkpoints
 - `hook_conversations` -- Cursor `conversation_id` to Slack thread mapping
 
@@ -111,7 +113,8 @@ Slack Channel  <--Socket Mode-->  Slacksor  <--subprocess-->  cursor agent CLI
 - `slacksor.py` -- entrypoint, CLI parser, runtime lifecycle
 - `slack_handlers.py` -- Slack event routing and bridge commands
 - `session_manager.py` -- agent process lifecycle per workspace
-- `cursor_agent.py` -- `cursor agent` subprocess wrapper and stream-json parser
+- `grok_agent.py` -- Grok Build login, model discovery and session commands
+- `cursor_agent.py` -- shared stream parser and legacy Cursor client
 - `db.py` -- SQLite schema and queries
 - `transcript_watcher.py` -- IDE transcript mirroring
 - `tui/` -- Textual dashboard
@@ -123,14 +126,14 @@ On startup, Slacksor installs user-level hook files if they are missing:
 - `~/.cursor/hooks.json`
 - `~/.cursor/hooks/slacksor_sync.py`
 
-The hook script captures `beforeSubmitPrompt` and `afterAgentResponse` events, writing them to `~/.cursor/slacksor-hook-events.jsonl`. Slacksor consumes these events to mirror IDE conversations into Slack threads, so replies in Slack can resume the same IDE chat.
+The hook script captures `beforeSubmitPrompt` and `afterAgentResponse` events, writing them to `~/.cursor/slacksor-hook-events.jsonl`. Slacksor consumes these events to mirror IDE conversations into Slack threads. Only legacy Cursor can resume a Cursor IDE chat directly.
 
 Disable with `SLACKSOR_ENABLE_CURSOR_HOOKS_SYNC=false`.
 
 ## Requirements
 
 - Python 3.11+
-- `cursor` CLI installed and authenticated
+- Grok Build CLI 2.x or legacy Cursor installed and authenticated
 - A Slack workspace where you can create apps
 
 ## License
