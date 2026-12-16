@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
+from contextlib import ExitStack
 import logging
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Protocol
 
 from slack_bolt import App as SlackBoltApp
 from slack_bolt.adapter.socket_mode import SocketModeHandler
@@ -30,23 +31,45 @@ from tui.app import run as run_tui_app
 from tui.screens.dashboard import DashboardController, Project, Session
 
 
+class ChannelDirectory(Protocol):
+    def ensure_channel(self, channel_name: str) -> str: ...
+
+
+class ModelCatalog(Protocol):
+    def list_models(self) -> list[str]: ...
+
+
+class SessionControls(Protocol):
+    def list_live_sessions(self) -> list[dict]: ...
+    def get_active_for_workspace(self, workspace_path: str) -> object | None: ...
+    def kill_session(self, session_id: str, pid: int | None = None) -> bool: ...
+    def stop_workspace_session(self, workspace_path: str) -> bool: ...
+    def stop_all_sessions(self, workspace_path: str | None = None) -> int: ...
+
+
 class RuntimeController(DashboardController):
     def __init__(
         self,
         db: Database,
-        slack_client: SlackClientAdapter,
-        sessions: SessionManager,
-        cursor_client: CursorAgentClient,
+        slack_client: ChannelDirectory,
+        sessions: SessionControls,
+        cursor_client: ModelCatalog,
         logger: logging.Logger,
+        connected: Callable[[], bool] | None = None,
     ) -> None:
         self._db = db
         self._slack = slack_client
         self._sessions = sessions
         self._cursor_client = cursor_client
         self._logger = logger
-        self._runtime_logs: deque[str] = deque()
+        self.demo = False
+        self._connected = connected
+        self._runtime_logs: deque[str] = deque(maxlen=1000)
         self._runtime_logs_lock = threading.Lock()
-        self._model_cache_ttl_seconds = 24 * 60 * 60 # 1 day
+        self._model_cache_ttl_seconds = 24 * 60 * 60
+
+    def is_connected(self) -> bool | None:
+        return self._connected() if self._connected else None
 
     def get_projects(self) -> list[Project]:
         projects: list[Project] = []
@@ -56,62 +79,78 @@ class RuntimeController(DashboardController):
                     id=str(row["workspace_path"]),
                     path=str(row["workspace_path"]),
                     channel=f"#{row['channel_name']}",
-                    model_override=(str(row["default_model_override"]) if row["default_model_override"] else None),
+                    model_override=(
+                        str(row["default_model_override"]) if row["default_model_override"] else None
+                    ),
                 )
             )
         return projects
 
     def get_sessions(self) -> list[Session]:
         sessions: list[Session] = []
-        for row in self._db.list_running_sessions():
+        for row in self._sessions.list_live_sessions():
             sessions.append(
                 Session(
                     id=str(row["id"]),
                     project_id=str(row["workspace_path"]),
                     status=str(row["status"]),
+                    pid=row["pid"],
+                    queued=row.get("queued", 0),
+                    chat_id=row["cursor_chat_id"],
+                    thread_ts=row["thread_ts"],
                 )
             )
         return sessions
 
     def add_project(self, path: str, channel: str, model_override: str | None) -> None:
-        workspace = str(Path(path).expanduser().resolve())
-        channel_name = channel.strip().lstrip("#")
-        if not channel_name:
-            channel_name = Path(workspace).name.lower()
-        channel_id = self._slack.ensure_channel(channel_name)
-        self._db.add_project(
-            workspace_path=workspace,
-            channel_name=channel_name,
-            channel_id=channel_id,
-            default_model_override=model_override,
-        )
-        self._logger.info("Added project %s -> #%s", workspace, channel_name)
+        self._save_project(None, path, channel, model_override)
 
     def edit_project(self, project_id: str, path: str, channel: str, model_override: str | None) -> None:
-        original_workspace = project_id
-        updated_workspace = str(Path(path).expanduser().resolve())
-        channel_name = channel.strip().lstrip("#") or Path(updated_workspace).name.lower()
-        channel_id = self._slack.ensure_channel(channel_name)
-        if original_workspace != updated_workspace:
-            self._db.remove_project(original_workspace)
-        self._db.add_project(
-            workspace_path=updated_workspace,
-            channel_name=channel_name,
-            channel_id=channel_id,
-            default_model_override=model_override,
-        )
-        self._logger.info("Edited project %s -> %s", original_workspace, updated_workspace)
+        self._save_project(project_id, path, channel, model_override)
+
+    def _save_project(self, original: str | None, path: str, channel: str, override: str | None) -> None:
+        directory = Path(path).expanduser().resolve()
+        if not path.strip() or not directory.is_dir():
+            raise ValueError("Choose an existing workspace directory.")
+        workspace = str(directory)
+        name = (channel.strip().removeprefix("#") or directory.name).lower()
+        if not name or "#" in name or any(ch.isspace() for ch in name):
+            raise ValueError("Enter a channel name without spaces or extra # signs.")
+
+        # Check before a Slack request can join or create a public channel.
+        current = None
+        for row in self._db.list_projects():
+            if row["workspace_path"] == original:
+                current = row
+            elif (
+                row["workspace_path"].casefold() == workspace.casefold()
+                or row["channel_name"].lower() == name
+            ):
+                raise ValueError(f"Directory or channel already mapped to {row['workspace_path']}.")
+        if original and not current:
+            raise ValueError("This project no longer exists.")
+        same_channel = current and current["channel_name"].lower() == name
+        if original and (workspace != original or not same_channel):
+            self._require_idle(original)
+        channel_id = current["channel_id"] if same_channel else None
+        if not channel_id:
+            channel_id = self._slack.ensure_channel(name)
+        self._db.save_project(original, workspace, name, channel_id, override)
+        self._logger.info("Saved project %s -> #%s", workspace, name)
+
+    def _require_idle(self, workspace: str) -> None:
+        if self._sessions.get_active_for_workspace(workspace) or self._db.get_active_session_for_workspace(
+            workspace
+        ):
+            raise ValueError("Stop the active session before changing this mapping.")
 
     def delete_project(self, project_id: str) -> None:
+        self._require_idle(project_id)
         self._db.remove_project(project_id)
         self._logger.info("Deleted project %s", project_id)
 
-    def kill_session(self, session_id: str) -> None:
-        session_rows = self._db.list_sessions()
-        target = next((row for row in session_rows if str(row["id"]) == session_id), None)
-        if target is None:
-            return
-        self._sessions.stop_workspace_session(str(target["workspace_path"]))
+    def kill_session(self, session_id: str, pid: int | None = None) -> bool:
+        return self._sessions.kill_session(session_id, pid)
 
     def append_log(self, message: str) -> None:
         self._logger.info("%s", message)
@@ -147,12 +186,10 @@ class RuntimeController(DashboardController):
         return [str(row["workspace_path"]) for row in self._db.list_projects()]
 
     def get_all_sessions(self, workspace_path: str | None = None) -> list[dict[str, Any]]:
-        if workspace_path is not None:
-            return self._db.list_sessions_for_project(workspace_path)
-        return self._db.list_sessions()
+        return self._db.list_sessions(workspace_path)
 
     def clear_sessions(self, workspace_path: str | None = None) -> int:
-        self._sessions.stop_all_sessions()
+        self._sessions.stop_all_sessions(workspace_path)
         return self._db.clear_sessions(workspace_path)
 
     def clear_all(self) -> None:
@@ -210,6 +247,9 @@ class SlacksorRuntime:
         self._socket_handler: SocketModeHandler | None = None
         self._sleep_inhibitor = create_inhibitor(logger=self._emit_log)
 
+    def is_connected(self) -> bool:
+        return self._socket_handler is not None and self._socket_handler.client.is_connected()
+
     def set_ui_log_sink(self, sink: Callable[[str], None] | None) -> None:
         self._ui_log_sink = sink
 
@@ -217,6 +257,12 @@ class SlacksorRuntime:
         self.logger.info("%s", message)
         if self._ui_log_sink is not None:
             self._ui_log_sink(message)
+
+    def _set_presence(self, presence: str) -> None:
+        try:
+            self.slack_adapter.set_presence(presence)
+        except OSError as exc:
+            self._emit_log(f"Slack presence update failed: {exc}")
 
     def start_listener(self) -> None:
         app = SlackBoltApp(token=self.config.slack_bot_token)
@@ -230,11 +276,14 @@ class SlacksorRuntime:
         self._socket_handler = handler
 
         def _run_socket() -> None:
-            handler.start()
+            try:
+                handler.start()
+            except Exception as exc:
+                self._emit_log(f"Slack connection failed: {exc}")
 
         self._socket_thread = threading.Thread(target=_run_socket, daemon=True)
         self._socket_thread.start()
-        self.slack_adapter.set_presence("auto")
+        self._set_presence("auto")
         self._sleep_inhibitor.activate()
         self._emit_log("Slack Socket Mode listener started")
 
@@ -257,14 +306,16 @@ class SlacksorRuntime:
 
     def stop(self) -> None:
         self._stop_event.set()
-        self._sleep_inhibitor.deactivate()
-        self.slack_adapter.set_presence("away")
-        self.sessions.shutdown()
-        self.watcher.stop()
-        self.hook_watcher.stop()
-        if self._socket_handler is not None and hasattr(self._socket_handler, "close"):
-            self._socket_handler.close()
-        self.db.close()
+        # Disconnect first and close SQLite last, even if another cleanup step fails.
+        with ExitStack() as cleanup:
+            cleanup.callback(self.db.close)
+            cleanup.callback(self._set_presence, "away")
+            cleanup.callback(self._sleep_inhibitor.deactivate)
+            cleanup.callback(self.hook_watcher.stop)
+            cleanup.callback(self.watcher.stop)
+            cleanup.callback(self.sessions.shutdown)
+            if self._socket_handler is not None and hasattr(self._socket_handler, "close"):
+                cleanup.callback(self._socket_handler.close)
 
     def ensure_cursor_auth(self) -> None:
         self._emit_log("Checking Cursor Agent authentication...")
@@ -312,6 +363,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     subparsers.add_parser("list-projects")
     subparsers.add_parser("serve")
+    subparsers.add_parser("demo", help="Try the TUI with isolated sample data")
     subparsers.add_parser("help")
     model_parser = subparsers.add_parser("model")
     model_parser.add_argument("model_name", nargs="?")
@@ -320,7 +372,9 @@ def _build_parser() -> argparse.ArgumentParser:
     subparsers.add_parser("exit")
     clear_db_parser = subparsers.add_parser("clear-db")
     clear_db_parser.add_argument(
-        "--all", action="store_true", dest="clear_everything",
+        "--all",
+        action="store_true",
+        dest="clear_everything",
         help="Clear everything including projects and settings",
     )
     clear_db_parser.add_argument("--workspace", default="")
@@ -340,9 +394,20 @@ def _configure_logging() -> logging.Logger:
 def main() -> None:
     parser = _build_parser()
     args = parser.parse_args()
+    if args.command == "demo":
+        from tui.demo import DemoServices
+
+        demo = DemoServices()
+        controller = RuntimeController(demo.db, demo, demo, demo, logging.getLogger("demo"))
+        controller.demo = True
+        controller.push_runtime_log("Offline demo. Changes disappear when you quit.")
+        controller.push_runtime_log("Press h for keyboard shortcuts or c to inspect sample chats.")
+        run_tui_app(controller=controller, on_shutdown=demo.db.close)
+        return
     logger = _configure_logging()
-    ensure_cursor_hook_files(lambda message: logger.info("%s", message))
     config = load_config()
+    if args.command in (None, "serve") and config.enable_cursor_hooks_sync:
+        ensure_cursor_hook_files(lambda message: logger.info("%s", message))
     runtime = SlacksorRuntime(config=config, logger=logger)
     controller = RuntimeController(
         db=runtime.db,
@@ -350,6 +415,7 @@ def main() -> None:
         sessions=runtime.sessions,
         cursor_client=runtime.cursor,
         logger=logger,
+        connected=runtime.is_connected,
     )
 
     if args.command == "add-project":
@@ -413,9 +479,9 @@ def main() -> None:
         runtime.serve_forever()
         return
 
+    runtime.set_ui_log_sink(controller.push_runtime_log)
     runtime.ensure_cursor_auth()
     runtime.sessions.recover_orphans()
-    runtime.set_ui_log_sink(controller.push_runtime_log)
     runtime.start_listener()
     runtime.maybe_start_cursor_hooks_sync()
     runtime.maybe_start_transcript_mirror()

@@ -55,6 +55,12 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
+The dashboard requires Textual 8 or later. If you have an older installation, run `python -m pip install -r requirements.txt` inside your virtual environment.
+
+### Try the dashboard offline
+
+Run `./start.sh demo` or `python src/slacksor.py demo`. The demo uses an in-memory database and simulated channels and agents. It runs without tokens, a Cursor installation or changes to your hook configuration. You can test adding projects, switching models, stopping sample agents and clearing history. All demo changes disappear on exit.
+
 ## Configure Environment
 
 ```bash
@@ -145,11 +151,31 @@ Slacksor if capture fails.
 
 ## TUI Key Bindings
 
-- `h` -- help
-- `m` -- cycle default model
-- `s` -- stop selected workspace session
-- `k` -- kill selected running session row
-- `q` -- exit TUI
+The top bar shows Slack connectivity, agent and queue counts, and the default model when space permits. The project table shows each effective model. A gold ◆ indicates an override. The highlighted row stays selected as the bridge updates.
+
+| Key | Action |
+| --- | --- |
+| `1`, `2`, `3` | Focus Projects, Active sessions or Activity |
+| `Tab`, `Shift+Tab` | Cycle through panels or dialog controls |
+| `↑`, `↓`, `PgUp`, `PgDn` | Navigate rows or scroll |
+| `/`, `Enter`, `Esc` | Search, return to matches, clear the filter |
+| `a`, `e`, `d` | Add, edit or remove a project mapping |
+| `Enter` on a row | Edit the project or inspect the session |
+| `Ctrl+S`, `Esc` | Save a form or cancel |
+| `m` | Choose the default model for new requests |
+| `s`, `k` | Stop the selected project's agent or the selected session after confirmation |
+| `c` | Open chat history with project and text filters |
+| `Space`, `End` | Pause or resume Activity, or jump to the latest entry while focused there |
+| `r` | Refresh the dashboard or history |
+| `x` | Clear local session history after typing `DELETE` |
+| `h`, `?` | Open keyboard help |
+| `q` | Quit the dashboard or return from history |
+
+Narrow terminals stack the panels. Below 17 rows, use `Tab` or the number keys to see one panel at a time.
+
+**Project changes.** Choose an existing directory and a unique public channel. Slacksor joins the channel or creates it when needed. Changing the directory moves the local records and keeps session history. Removing a mapping deletes its local sessions and leaves the directory and Slack channel intact. Stop active work before moving, remapping or removing a project.
+
+**Session history.** Press `c` and then `Enter` on a row for the full chat and thread IDs, timestamps in UTC and recorded token usage. To clear only one workspace, select it in the project dropdown, clear any text search, then press `x`. On the dashboard or with **All projects** selected, `x` applies to every project. Clearing history stops affected agents and drops queued requests. Project mappings, settings, transcript checkpoints and hook mappings remain.
 
 ## How To Get Tokens Quickly
 

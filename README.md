@@ -11,6 +11,14 @@
 
 ---
 
+## Terminal dashboard
+
+![Slacksor dashboard showing sample projects, active sessions and activity](assets/dashboard.png)
+
+After [installing dependencies](INSTRUCTIONS.md#install-dependencies), run `./start.sh demo` to try the dashboard offline. It uses sample sessions in memory. Changes disappear when you quit. It skips Slack, Cursor, the local database file and hook setup.
+
+Use `./start.sh` for the live bridge. Press `a` to map a directory to a channel, `/` to filter, `c` to browse chat history or `h` for [all keyboard shortcuts](INSTRUCTIONS.md#tui-key-bindings). A gold diamond marks a project model override.
+
 ## How It Works
 
 Slacksor maps local workspace paths to Slack channels. When a message arrives in a mapped channel, it spawns a headless `cursor agent` subprocess, streams the output, and posts the result back into the Slack thread.

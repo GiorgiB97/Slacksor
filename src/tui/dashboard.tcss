@@ -1,174 +1,171 @@
-Horizontal {
-    height: 1fr;
-}
+$ink: #0d1420;
+$surface-panel: #131e2d;
+$line: #33475f;
+$muted: #95a9c0;
+$mint: #63e6c3;
+$coral: #ff8991;
 
-#left-panel {
-    width: 50%;
-    height: 1fr;
+Screen {
+    background: $ink;
+    color: #deebf8;
+    scrollbar-size: 1 1;
+    scrollbar-background: $surface-panel;
+    scrollbar-color: #415a71;
 }
-
-#log-panel {
-    width: 50%;
-    height: 1fr;
+.topbar {
+    height: 1;
+    background: #1b293c;
+    margin-bottom: 1;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
 }
-
-.panel-title {
+#overview {
+    layout: horizontal;
+    height: 3fr;
+    margin: 0 1;
+}
+.panel {
+    background: $surface-panel;
+    border: round $line;
+    border-title-color: #c5d3e8;
+    border-title-style: bold;
+    border-subtitle-color: $muted;
+    border-subtitle-align: right;
+    width: 1fr;
+}
+.panel:focus-within {
+    border: round $mint;
+    border-title-color: $mint;
+    border-subtitle-color: $mint;
+}
+#projects { width: 6fr; margin-right: 1; }
+#sessions { width: 5fr; }
+#activity { height: 2fr; margin: 0 1; }
+#activity, #history { width: 1fr; }
+#activity RichLog {
+    padding: 0 1;
+    background: $surface-panel;
+    height: 1fr;
+    scrollbar-size: 1 1;
+    scrollbar-background: $surface-panel;
+    scrollbar-color: #415a71;
+}
+#project-path, #session-path, .empty {
+    padding: 0 1;
+    color: $muted;
+}
+#project-path, #session-path {
+    height: 1;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+    background: #192639;
+}
+.empty { height: auto; }
+#busy, #search {
+    display: none;
+    margin: 0 1;
+    height: 1;
+    padding: 0 1;
+    background: #203347;
+    color: $mint;
+}
+#busy { color: #ffc87a; }
+DataTable {
+    scrollbar-size: 1 1;
+    scrollbar-background: $surface-panel;
+    scrollbar-color: #415a71;
+    height: 1fr;
+    width: 1fr;
+    background: $surface-panel;
+    color: #deebf8;
+}
+DataTable > .datatable--header {
+    background: #1b293c;
+    color: #a7b9ce;
+    text-style: none;
+}
+DataTable > .datatable--cursor {
+    background: #223249;
+    color: #deebf8;
+}
+DataTable:focus > .datatable--cursor {
+    background: #17434b;
+    color: #ffffff;
     text-style: bold;
+}
+DataTable > .datatable--hover { background: #243c51; }
+Footer {
+    background: #1b293c;
     padding: 0 1;
 }
+FooterKey { background: #1b293c; }
+FooterKey > .footer-key--key { background: #1b293c; color: $mint; }
+FooterKey > .footer-key--description { background: #1b293c; color: #deebf8; }
 
-#projects-table {
-    height: 1fr;
-    min-height: 5;
-}
+DashboardScreen.narrow #overview { layout: vertical; height: 5fr; }
+DashboardScreen.narrow #projects { margin-right: 0; width: 1fr; height: 3fr; }
+DashboardScreen.narrow #sessions { width: 1fr; height: 2fr; }
+DashboardScreen.short .topbar { margin-bottom: 0; }
+DashboardScreen.short #project-path, DashboardScreen.short #session-path { display: none; }
+DashboardScreen.short #overview { height: 3fr; }
+DashboardScreen.short #activity { height: 2fr; }
+DashboardScreen.short.narrow #overview { height: 4fr; }
+DashboardScreen.short.narrow #projects, DashboardScreen.short.narrow #sessions { height: 1fr; }
 
-#sessions-table {
-    height: 1fr;
-    min-height: 5;
-}
+#history { margin: 0 1; }
+#session-filter-bar { height: 3; margin: 0 1; }
+#session-project-filter, #history-search { width: 1fr; }
+#session-project-filter { margin-right: 1; }
 
-#log {
-    height: 1fr;
-    min-height: 5;
-}
-
-AddProjectScreen {
+ModalScreen {
     align: center middle;
+    background: $ink 72%;
 }
-
-ModelSelectScreen {
-    align: center middle;
-}
-
-ConfirmScreen {
-    align: center middle;
-}
-
-#confirm-dialog {
-    width: 50;
+.dialog {
+    width: 62;
+    max-width: 96%;
+    height: auto;
+    max-height: 100%;
     padding: 1 2;
-    border: solid $error;
-    background: $surface;
-    height: auto;
+    border: round $mint;
+    border-title-color: $mint;
+    border-title-style: bold;
+    border-subtitle-color: $muted;
+    background: $surface-panel;
 }
-
-#confirm-message {
-    margin-bottom: 1;
-    text-align: center;
+.dialog.danger {
+    border: round $coral;
+    border-title-color: $coral;
 }
-
-#confirm-buttons {
-    padding-top: 1;
-    height: auto;
+#form Label { color: #c5d3e8; text-style: bold; }
+#form-message { color: $muted; }
+#form-message.error { color: $coral; }
+Input, Select > SelectCurrent {
+    background: #1b293c;
+    border: tall #33475f;
 }
-
-#confirm-buttons Button {
-    width: 1fr;
-}
-
-#form {
-    width: 60;
-    padding: 1 2;
-    border: solid $primary;
-    background: $surface;
-}
-
-.form-field {
-    margin-bottom: 1;
-    height: auto;
-}
-
-#form Select {
+Input:focus, Select:focus > SelectCurrent { border: tall $mint; }
+#search { border: none; }
+#type-confirm-hint { margin-top: 1; color: #ffc87a; }
+.buttons {
     height: 3;
-}
-
-#model-select-form {
-    width: 76;
-    max-width: 95%;
-    padding: 2 2;
-    border: solid $primary;
-    background: $surface;
-    height: auto;
-}
-
-#model-select-title {
-    margin-bottom: 1;
-}
-
-#model-select-control {
     margin-top: 1;
-    margin-bottom: 1;
-    height: auto;
 }
+.buttons Button, #close { width: 1fr; min-width: 6; }
+.buttons Button:first-child { margin-right: 1; }
+Button.-primary { background: #17645e; color: white; }
+Button.-error { background: #913848; color: white; }
+Button:focus { text-style: bold underline; }
 
-#buttons {
-    padding-top: 2;
-    height: auto;
-}
-
-#buttons Button {
-    width: 1fr;
-}
-
-#model-select-input {
-    width: 1fr;
-    height: 3;
-}
-
-TypeConfirmScreen {
-    align: center middle;
-}
-
-#type-confirm-dialog {
-    width: 60;
-    padding: 1 2;
-    border: solid $error;
-    background: $surface;
-    height: auto;
-}
-
-#type-confirm-message {
-    margin-bottom: 1;
-    text-align: center;
-}
-
-#type-confirm-hint {
-    margin-bottom: 1;
-    color: $warning;
-}
-
-#type-confirm-input {
-    margin-bottom: 1;
-}
-
-#type-confirm-buttons {
-    padding-top: 1;
-    height: auto;
-}
-
-#type-confirm-buttons Button {
-    width: 1fr;
-}
-
-#session-explorer {
-    height: 1fr;
-}
-
-#session-filter-bar {
-    height: 3;
+AddProjectScreen.compact .dialog { padding: 0 1; }
+AddProjectScreen.compact Input,
+AddProjectScreen.compact Select,
+AddProjectScreen.compact Select > SelectCurrent {
+    height: 1;
+    border: none;
     padding: 0 1;
 }
-
-#session-filter-label {
-    width: auto;
-    padding-top: 1;
-}
-
-#session-project-filter {
-    width: 1fr;
-    height: 3;
-}
-
-#session-explorer-table {
-    height: 1fr;
-}
+AddProjectScreen.compact Input:focus,
+AddProjectScreen.compact Select:focus > SelectCurrent { background: #17434b; }
+AddProjectScreen.compact #form Label { margin-top: 1; }
+AddProjectScreen.compact .buttons { margin-top: 0; }

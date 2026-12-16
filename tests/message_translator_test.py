@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from message_translator import (
-    SlackMessageRef,
     _p_to_ts,
     extract_slack_message_urls,
     is_stop_command,

@@ -1,6 +1,6 @@
 """Confirmation modal screen for Slacksor TUI."""
 
-from textual.containers import Horizontal, Vertical
+from textual.containers import Horizontal, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Button, Static
 
@@ -15,9 +15,10 @@ class ConfirmScreen(ModalScreen[bool]):
         self._message = message
 
     def compose(self) -> "ModalScreen.ComposeResult":
-        with Vertical(id="confirm-dialog"):
-            yield Static(self._message, id="confirm-message")
-            with Horizontal(id="confirm-buttons"):
+        with VerticalScroll(can_focus=False, id="confirm-dialog", classes="dialog danger") as dialog:
+            dialog.border_title = "Confirm action"
+            yield Static(self._message, markup=False, id="confirm-message")
+            with Horizontal(classes="buttons", id="confirm-buttons"):
                 yield Button("Confirm", variant="error", id="confirm-yes")
                 yield Button("Cancel", variant="default", id="confirm-no")
 

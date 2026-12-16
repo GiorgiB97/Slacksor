@@ -5,6 +5,15 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
+# Prefer an explicitly activated environment, then the project installation.
+if [[ -z "${VIRTUAL_ENV:-}" && -x .venv/bin/python ]]; then
+  export PATH="$SCRIPT_DIR/.venv/bin:$PATH"
+fi
+
+if [[ "${1:-}" == "demo" ]]; then
+  exec python src/slacksor.py demo
+fi
+
 ENV_FILE=".env"
 
 prompt_value() {

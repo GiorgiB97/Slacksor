@@ -1,16 +1,18 @@
-"""Add/Edit project modal screen for Slacksor TUI."""
+"""Project mapping editor."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
-from textual.containers import Horizontal, Vertical
+from rich.text import Text
+from textual import events, work
+from textual.app import ComposeResult
+from textual.containers import Horizontal, VerticalScroll
 from textual.screen import ModalScreen
-from textual.widgets import Button, Input, Label, Select
+from textual.widgets import Button, Input, Label, Select, Static
 
 
 @dataclass
 class ProjectFormResult:
-    """Result from add/edit project form."""
-
     project_id: str | None
     path: str
     channel: str
@@ -18,90 +20,113 @@ class ProjectFormResult:
 
 
 class AddProjectScreen(ModalScreen[ProjectFormResult | None]):
-    """Modal for adding or editing a project (path and channel)."""
-
-    BINDINGS = [("escape", "cancel", "Cancel")]
+    BINDINGS = [("escape", "cancel", "Cancel"), ("ctrl+s", "save", "Save")]
     _NO_OVERRIDE_VALUE = "__none__"
 
     def __init__(
         self,
+        save: Callable[[ProjectFormResult], None],
+        model_options: list[str],
         path: str = "",
         channel: str = "",
         model_override: str | None = None,
-        model_options: list[str] | None = None,
         project_id: str | None = None,
-        **kwargs,
     ) -> None:
-        super().__init__(**kwargs)
+        super().__init__()
+        self._save = save
         self._path = path
         self._channel = channel
         self._model_override = model_override
-        self._model_options = model_options if model_options else []
+        self._model_options = model_options
         self._project_id = project_id
+        self._saving = False
 
-    def compose(self) -> "ModalScreen.ComposeResult":
-        select_options = [("No override", self._NO_OVERRIDE_VALUE)]
-        for option in self._model_options:
-            select_options.append((option, option))
-        if self._model_override and self._model_override not in self._model_options:
-            select_options.append((self._model_override, self._model_override))
-        selected_model = self._model_override or self._NO_OVERRIDE_VALUE
-        with Vertical(id="form"):
-            with Vertical(classes="form-field"):
-                yield Label("Project path:")
-                yield Input(
-                    id="path-input",
-                    placeholder="/path/to/project",
-                    value=self._path,
-                )
-            with Vertical(classes="form-field"):
-                yield Label("Channel:")
-                yield Input(
-                    id="channel-input",
-                    placeholder="#channel",
-                    value=self._channel,
-                )
-            with Vertical(classes="form-field"):
-                yield Label("Override default model (optional):")
-                yield Select(
-                    options=select_options,
-                    value=selected_model,
-                    id="model-override-select",
-                )
-            with Horizontal(id="buttons"):
-                yield Button("Save", variant="primary", id="save")
+    def compose(self) -> ComposeResult:
+        options = [("Use default model", self._NO_OVERRIDE_VALUE)]
+        models = dict.fromkeys([*self._model_options, self._model_override])
+        options.extend((Text(model), model) for model in models if model)
+        with VerticalScroll(can_focus=False, id="form", classes="dialog") as form:
+            form.border_title = "Add project" if self._project_id is None else "Edit project"
+            form.border_subtitle = "Ctrl+S  Save   Esc  Cancel"
+            yield Label("Workspace directory")
+            yield Input(id="path-input", placeholder="~/Projects/example", value=self._path)
+            yield Label("Slack channel")
+            yield Input(id="channel-input", placeholder="#example", value=self._channel)
+            yield Label("Project model")
+            yield Select(
+                options=options,
+                allow_blank=False,
+                value=self._model_override or self._NO_OVERRIDE_VALUE,
+                id="model-override-select",
+            )
+            yield Static("Slacksor joins or creates this public channel.", id="form-message", markup=False)
+            with Horizontal(classes="buttons"):
                 yield Button("Cancel", id="cancel")
+                yield Button("Save", variant="primary", id="save")
 
     def on_mount(self) -> None:
         self.query_one("#path-input", Input).focus()
 
+    def on_resize(self, event: events.Resize) -> None:
+        self.set_class(event.size.height < 22, "compact")
+
     def action_cancel(self) -> None:
-        self.dismiss(None)
+        if not self._saving:
+            self.dismiss(None)
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "save":
-            path_input = self.query_one("#path-input", Input)
-            channel_input = self.query_one("#channel-input", Input)
-            model_select = self.query_one("#model-override-select", Select)
-            path = path_input.value.strip()
-            channel = channel_input.value.strip()
-            if path and channel:
-                model_value = model_select.value
-                model_override = None
-                if isinstance(model_value, str) and model_value != self._NO_OVERRIDE_VALUE:
-                    model_override = model_value
-                result = ProjectFormResult(
-                    project_id=self._project_id,
-                    path=path,
-                    channel=channel,
-                    model_override=model_override,
-                )
-                self.dismiss(result)
+            self.action_save()
         else:
-            self.dismiss(None)
+            self.action_cancel()
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input.id == "path-input":
             self.query_one("#channel-input", Input).focus()
-        elif event.input.id == "channel-input":
-            self.query_one("#model-override-select", Select).focus()
+        else:
+            self.action_save()
+
+    def _message(self, text: str, error: bool = True) -> None:
+        message = self.query_one("#form-message", Static)
+        message.set_class(error, "error")
+        message.update(text)
+        message.scroll_visible(animate=False)
+
+    def action_save(self) -> None:
+        if self._saving:
+            return
+        path_input = self.query_one("#path-input", Input)
+        channel_input = self.query_one("#channel-input", Input)
+        path = path_input.value.strip()
+        channel = channel_input.value.strip().removeprefix("#").lower()
+        if not path:
+            path_input.focus()
+            self._message("A workspace directory is required.")
+            return
+        if not channel:
+            channel_input.focus()
+            self._message("A Slack channel is required.")
+            return
+        if "#" in channel or any(ch.isspace() for ch in channel):
+            channel_input.focus()
+            self._message("Enter one channel name without spaces or extra # signs.")
+            return
+        model = self.query_one("#model-override-select", Select).value
+        override = model if isinstance(model, str) and model != self._NO_OVERRIDE_VALUE else None
+        self._saving = True
+        self._submit(ProjectFormResult(self._project_id, path, channel, override))
+
+    @work
+    async def _submit(self, result: ProjectFormResult) -> None:
+        form = self.query_one("#form")
+        form.disabled = True
+        self._message("Saving project…", error=False)
+        try:
+            await self.app.run_io(self._save, result)
+        except Exception as exc:
+            self._saving = False
+            form.disabled = False
+            self._message(str(exc) or "Could not save this project.")
+            self.query_one("#path-input").focus()
+        else:
+            self.dismiss(result)

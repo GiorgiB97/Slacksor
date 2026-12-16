@@ -4,6 +4,9 @@ import logging
 from pathlib import Path
 from typing import Any
 
+import pytest
+from session_manager import ActiveProcess, SessionManager
+
 from config import AppConfig
 from db import Database
 import slacksor
@@ -27,6 +30,9 @@ class FakeSlackAdapter:
 class FakeSessions:
     def __init__(self) -> None:
         self.killed: list[str] = []
+
+    def get_active_for_workspace(self, workspace_path: str) -> None:
+        return None
 
     def kill_active_for_workspace(self, workspace_path: str) -> None:
         self.killed.append(workspace_path)
@@ -57,7 +63,7 @@ def test_build_parser_accepts_commands() -> None:
     assert parsed_model.model_name == "gpt-5"
 
 
-def test_runtime_controller_project_crud(database: Database) -> None:
+def test_runtime_controller_project_crud(database: Database, tmp_path: Path) -> None:
     slack = FakeSlackAdapter()
     sessions = FakeSessions()
     cursor = FakeCursorClient()
@@ -68,11 +74,11 @@ def test_runtime_controller_project_crud(database: Database) -> None:
         cursor_client=cursor,  # type: ignore[arg-type]
         logger=logging.getLogger("test"),
     )
-    controller.add_project("/tmp/a", "my-channel", None)
+    controller.add_project(str(tmp_path), "my-channel", None)
     projects = controller.get_projects()
     assert len(projects) == 1
     assert projects[0].channel == "#my-channel"
-    controller.edit_project(projects[0].id, "/tmp/a", "my-channel-2", "gpt-5")
+    controller.edit_project(projects[0].id, str(tmp_path), "my-channel-2", "gpt-5")
     projects_after = controller.get_projects()
     assert projects_after[0].channel == "#my-channel-2"
     assert controller.list_model_options() == ["auto", "gpt-5.3-codex"]
@@ -177,7 +183,14 @@ def test_main_command_routes(monkeypatch, tmp_path: Path) -> None:
             self.stopped = False
             FakeRuntime.latest = self
 
+        def is_connected(self) -> bool:
+            return self.started
+
+        def ensure_cursor_auth(self) -> None:
+            self.authenticated = True
+
         def start_listener(self) -> None:
+            assert self.authenticated
             self.started = True
 
         def set_ui_log_sink(self, sink) -> None:
@@ -198,7 +211,7 @@ def test_main_command_routes(monkeypatch, tmp_path: Path) -> None:
     class FakeController:
         latest = None
 
-        def __init__(self, db, slack_client, sessions, cursor_client, logger) -> None:
+        def __init__(self, db, slack_client, sessions, cursor_client, logger, connected) -> None:
             del db, slack_client, sessions, cursor_client, logger
             self.added = None
             self.deleted = None
@@ -258,3 +271,203 @@ def test_main_command_routes(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setattr("sys.argv", ["slacksor.py"])
     main()
     assert ran_tui["value"] is True
+
+
+@pytest.fixture
+def controller(database: Database, app_config: AppConfig) -> RuntimeController:
+    slack = FakeSlackAdapter()
+    cursor = FakeCursorClient()
+    sessions = SessionManager(database, cursor, slack, app_config, lambda _: None)
+    return RuntimeController(database, slack, sessions, cursor, logging.getLogger("test"))
+
+
+def test_moving_workspace_preserves_history_and_sync_state(controller, database, tmp_path):
+    a = str(tmp_path)
+    b = tmp_path / "moved"
+    b.mkdir()
+    controller.add_project(a, "alpha", None)
+    row = database.get_or_create_session(a, "C_alpha", "1.1", "chat")
+    database.update_session_tokens(row["id"], 200, 50, 250)
+    database.upsert_hook_conversation(a, "conv", "C_alpha", "1.1", "chat")
+    database.upsert_transcript_state("file", a, "C_alpha", "1.1", 42)
+    controller.edit_project(a, str(b), "alpha", "custom")
+    assert database.get_project_by_workspace(a) is None
+    assert database.get_session("C_alpha", "1.1")["workspace_path"] == str(b)
+    assert database.get_hook_conversation(str(b), "conv")["cursor_chat_id"] == "chat"
+    assert database.get_transcript_state("file")["workspace_path"] == str(b)
+    for scope in (None, str(b)):
+        history = controller.get_all_sessions(scope)
+        assert history[0]["total_tokens"] == 250
+        assert history[0]["created_at"] == row["created_at"]
+
+
+def test_editor_rejects_duplicate_and_invalid_mappings(controller, tmp_path):
+    a = str(tmp_path)
+    b = tmp_path / "other"
+    b.mkdir()
+    controller.add_project(a, "#Alpha", None)
+    with pytest.raises(ValueError, match="directory"):
+        controller.add_project(str(tmp_path / "missing"), "missing", None)
+    with pytest.raises(ValueError, match="already"):
+        controller.add_project(a, "another", None)
+    with pytest.raises(ValueError, match="already"):
+        controller.add_project(str(b), "alpha", None)
+    controller.add_project(str(b), "beta", None)
+    with pytest.raises(ValueError, match="already"):
+        controller.edit_project(a, str(b), "gamma", None)
+    assert [p.channel for p in controller.get_projects()] == ["#alpha", "#beta"]
+
+
+def test_active_project_cannot_be_deleted_or_moved(controller, database, tmp_path):
+    a = str(tmp_path)
+    b = tmp_path / "other"
+    b.mkdir()
+    controller.add_project(a, "alpha", None)
+    row = database.get_or_create_session(a, "C_alpha", "1.1", "chat")
+    database.set_session_running(row["id"], a, 101)
+    with pytest.raises(ValueError, match="active"):
+        controller.edit_project(a, str(b), "alpha", None)
+    with pytest.raises(ValueError, match="active"):
+        controller.delete_project(a)
+    assert database.get_active_session_for_workspace(a)["pid"] == 101
+
+
+def test_stale_session_confirmation_does_not_stop_successor(controller, database, tmp_path):
+    a = str(tmp_path)
+    controller.add_project(a, "alpha", None)
+    first = database.get_or_create_session(a, "C_alpha", "1", "chat1")
+    second = database.get_or_create_session(a, "C_alpha", "2", "chat2")
+    database.set_session_running(second["id"], a, 102)
+    stopped = []
+    controller._cursor_client.terminate_process = stopped.append
+    controller._sessions._active_by_workspace[a] = ActiveProcess(a, second["id"], "2", 102)
+    assert not controller.kill_session(str(first["id"]))
+    assert not stopped
+    assert controller.get_sessions()[0].pid == 102
+    assert controller.kill_session(str(second["id"]))
+    assert stopped == [102]
+
+
+def test_clear_history_only_stops_requested_workspace(controller, database, tmp_path):
+    stopped = []
+    controller._cursor_client.terminate_process = stopped.append
+    for i in (1, 2):
+        path = str(tmp_path / str(i))
+        database.add_project(path, str(i), f"C{i}")
+        row = database.get_or_create_session(path, f"C{i}", "1", "chat")
+        database.set_session_running(row["id"], path, 100 + i)
+    assert controller.clear_sessions(str(tmp_path / "1")) == 1
+    assert stopped == [101]
+    assert database.get_session("C2", "1")["status"] == "running"
+
+
+def test_offline_demo_skips_user_environment_and_uses_ephemeral_history(monkeypatch):
+    def forbidden(*args, **kwargs):
+        raise AssertionError("demo must not configure the user's actual bridge")
+
+    def try_demo(controller, on_shutdown):
+        try:
+            assert len(controller.get_projects()) > 1
+            running = controller.get_sessions()[0]
+            assert controller.kill_session(running.id, running.pid)
+            assert controller.clear_sessions() > 0
+            assert not controller.get_all_sessions()
+        finally:
+            on_shutdown()
+
+    monkeypatch.setattr(slacksor, "load_config", forbidden)
+    monkeypatch.setattr(slacksor, "ensure_cursor_hook_files", forbidden)
+    monkeypatch.setattr(slacksor, "SlacksorRuntime", forbidden)
+    monkeypatch.setattr(slacksor, "run_tui_app", try_demo)
+    monkeypatch.setattr("sys.argv", ["slacksor.py", "demo"])
+    main()
+    main()
+
+
+def test_console_logging_stays_inside_running_tui(monkeypatch, capsys, controller):
+    import sys
+    import tui.app
+
+    root = logging.getLogger()
+    console = logging.StreamHandler(sys.stderr)
+    root.addHandler(console)
+    try:
+
+        def simulate_runtime(self):
+            logging.getLogger("slack_sdk").warning("Lost connection")
+            assert "Lost connection" not in capsys.readouterr().err
+            assert any("Lost connection" in line for line in controller.drain_runtime_logs())
+
+        monkeypatch.setattr(tui.app.SlacksorApp, "run", simulate_runtime)
+        tui.app.run(controller, lambda: None)
+        assert console in root.handlers
+    finally:
+        root.removeHandler(console)
+
+
+def test_starting_agent_is_visible_and_can_be_stopped_before_cursor_returns(controller, tmp_path):
+    import threading
+
+    started, release = threading.Event(), threading.Event()
+
+    def create_chat(workspace_path):
+        started.set()
+        release.wait(2)
+        return "unused"
+
+    workspace = str(tmp_path)
+    controller.add_project(workspace, "alpha", None)
+    controller._cursor_client.create_chat = create_chat
+    sender = threading.Thread(
+        target=controller._sessions.handle_message,
+        args=(workspace, "C_alpha", "1", "1", "run"),
+    )
+    sender.start()
+    try:
+        assert started.wait(1)
+        rows = controller.get_sessions()
+        assert len(rows) == 1 and rows[0].status == "starting"
+        assert controller.kill_session(rows[0].id, rows[0].pid)
+    finally:
+        controller.stop_workspace(workspace)
+        release.set()
+        sender.join()
+    assert controller.get_sessions() == []
+    assert controller.get_all_sessions() == []
+
+
+def test_moving_workspace_rolls_back_on_sync_collision(controller, database, tmp_path):
+    import sqlite3
+
+    source, dest = str(tmp_path), tmp_path / "renamed"
+    dest.mkdir()
+    controller.add_project(source, "alpha", None)
+    database.get_or_create_session(source, "C_alpha", "1", "chat")
+    database.upsert_hook_conversation(source, "conflict", "C_alpha", "1")
+    database.upsert_hook_conversation(str(dest), "conflict", "C_beta", "2")
+    with pytest.raises(sqlite3.IntegrityError):
+        controller.edit_project(source, str(dest), "alpha", None)
+    assert database.get_project_by_workspace(source)["channel_name"] == "alpha"
+    assert database.get_session("C_alpha", "1")["workspace_path"] == source
+
+
+def test_offline_shutdown_still_stops_agents_and_closes_database(app_config, monkeypatch):
+    import sqlite3
+
+    runtime = SlacksorRuntime(app_config, logging.getLogger("test"))
+    path = str(app_config.db_path.parent)
+    runtime.db.add_project(path, "test", "C_test")
+    row = runtime.db.get_or_create_session(path, "C_test", "1", "chat")
+    runtime.db.set_session_running(row["id"], path, 405)
+    runtime.sessions._active_by_workspace[path] = ActiveProcess(path, row["id"], "1", 405)
+    stopped = []
+    monkeypatch.setattr(runtime.cursor, "terminate_process", stopped.append)
+
+    def offline(presence):
+        raise OSError("Slack is offline")
+
+    monkeypatch.setattr(runtime.slack_adapter, "set_presence", offline)
+    runtime.stop()
+    assert stopped == [405]
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        runtime.db.list_sessions()

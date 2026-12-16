@@ -109,12 +109,10 @@ def test_handle_message_prepends_thread_context(database: Database, app_config: 
     cursor = FakeCursor()
     manager = SessionManager(database, cursor, slack, app_config, logger=lambda _: None)
     context = "Context from this Slack thread:\n\nUser: /review\nAgent: Summary: 5 minor, 3 nits."
-    manager.handle_message(
-        "/tmp/proj", "C1", "100.1", "100.1", "how many minor?", thread_context=context
-    )
+    manager.handle_message("/tmp/proj", "C1", "100.1", "100.1", "how many minor?", thread_context=context)
 
     def _done() -> bool:
-        return cursor.last_run_prompt is not None
+        return cursor.last_run_prompt is not None and manager.get_active_for_workspace("/tmp/proj") is None
 
     _wait_until(_done)
     assert cursor.last_run_prompt is not None
@@ -282,7 +280,9 @@ def test_completed_marker_not_posted_when_agent_fails(database: Database, app_co
     assert ("C1", "100.1", "white_check_mark") not in slack.reactions
 
 
-def test_handle_message_skips_stream_chunks_when_mirror_enabled(database: Database, app_config: AppConfig) -> None:
+def test_handle_message_skips_stream_chunks_when_mirror_enabled(
+    database: Database, app_config: AppConfig
+) -> None:
     mirrored_config = AppConfig(
         slack_bot_token=app_config.slack_bot_token,
         slack_app_token=app_config.slack_app_token,
@@ -417,3 +417,72 @@ def test_handle_message_posts_keepalive_check_in(database: Database, app_config:
     _wait_until(_done)
     assert ("C1", KEEPALIVE_MESSAGE, "100.1") in slack.posts
 
+
+def test_stop_during_launch_cannot_revive_session(database, app_config):
+    import threading
+
+    starting, release, finished = threading.Event(), threading.Event(), threading.Event()
+
+    class DelayedCursor(FakeCursor):
+        def run_prompt(self, **kwargs):
+            starting.set()
+            release.wait(2)
+            kwargs["on_process_started"](405)
+            return 405, FakeResult(status="failed")
+
+    database.add_project("/tmp/proj", "proj", "C1")
+    cursor, slack = DelayedCursor(), FakeSlack()
+    manager = SessionManager(database, cursor, slack, app_config, logger=lambda message: finished.set())
+    manager.handle_message("/tmp/proj", "C1", "1", "1", "run")
+    assert starting.wait(1)
+    assert manager.stop_workspace_session("/tmp/proj")
+    release.set()
+    assert finished.wait(1)
+    assert cursor.terminated == [405]
+    assert database.get_session("C1", "1")["status"] == "idle"
+    assert not slack.posts
+
+
+def test_auth_failure_is_reported_and_recorded_as_failed(database, app_config):
+    class ExpiredCursor(FakeCursor):
+        def run_prompt(self, **kwargs):
+            kwargs["on_process_started"](98)
+            return 98, FakeResult(status="auth_required")
+
+    database.add_project("/tmp/proj", "proj", "C1")
+    slack = FakeSlack()
+    manager = SessionManager(database, ExpiredCursor(), slack, app_config, logger=lambda _: None)
+    manager.handle_message("/tmp/proj", "C1", "1", "1", "run")
+    _wait_until(lambda: manager.get_active_for_workspace("/tmp/proj") is None)
+    assert database.get_session("C1", "1")["status"] == "failed"
+    assert ("C1", "1", "lock") in slack.reactions
+    assert any("not authenticated" in post[1] for post in slack.posts)
+
+
+def test_slack_messages_queue_while_creating_chat(database, app_config):
+    import threading
+
+    creating, release = threading.Event(), threading.Event()
+
+    class DelayedChat(FakeCursor):
+        def create_chat(self, workspace_path=None):
+            if not creating.is_set():
+                creating.set()
+                release.wait(2)
+            return super().create_chat(workspace_path)
+
+    database.add_project("/tmp/proj", "proj", "C1")
+    slack = FakeSlack()
+    manager = SessionManager(database, DelayedChat(), slack, app_config, logger=lambda _: None)
+    sender = threading.Thread(target=manager.handle_message, args=("/tmp/proj", "C1", "1", "1", "first"))
+    sender.start()
+    assert creating.wait(1)
+    try:
+        manager.handle_message("/tmp/proj", "C1", "2", "2", "second")
+        queued = manager.queue_depth("/tmp/proj")
+    finally:
+        release.set()
+        sender.join()
+    _wait_until(lambda: len([p for p in slack.posts if p[1] == AGENT_OUTPUT_COMPLETED_MARKER]) == 2)
+    assert queued == 1
+    assert [p[2] for p in slack.posts if p[1] == AGENT_OUTPUT_COMPLETED_MARKER] == ["1", "2"]

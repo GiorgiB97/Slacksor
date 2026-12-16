@@ -164,6 +164,54 @@ class Database:
             )
             self._connection.commit()
 
+    def _require_idle(self, workspace: str) -> None:
+        if self._fetchone(
+            "SELECT id FROM sessions WHERE workspace_path=? AND (status='running' OR is_active=1)",
+            (workspace,),
+        ):
+            raise ValueError("Stop the active session before changing this mapping.")
+
+    def save_project(
+        self,
+        original: str | None,
+        workspace: str,
+        channel: str,
+        channel_id: str,
+        override: str | None,
+    ) -> None:
+        """Commit a new mapping or move a project and all its local history together."""
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            conflict = self._fetchone(
+                """SELECT workspace_path FROM projects WHERE workspace_path IS NOT ?
+                   AND (workspace_path=? COLLATE NOCASE OR channel_name=? COLLATE NOCASE OR channel_id=?)""",
+                (original, workspace, channel, channel_id),
+            )
+            if conflict:
+                raise ValueError("This directory or channel is already mapped to a project.")
+            if original is None:
+                self._connection.execute(
+                    """INSERT INTO projects(workspace_path, channel_name, channel_id, default_model_override)
+                       VALUES (?, ?, ?, ?)""",
+                    (workspace, channel, channel_id, override),
+                )
+                return
+            existing = self._fetchone("SELECT channel_id FROM projects WHERE workspace_path=?", (original,))
+            if not existing:
+                raise ValueError("This project no longer exists.")
+            if workspace != original or existing["channel_id"] != channel_id:
+                self._require_idle(original)
+            self._connection.execute(
+                """UPDATE projects SET workspace_path=?, channel_name=?, channel_id=?, default_model_override=?
+                   WHERE workspace_path=?""",
+                (workspace, channel, channel_id, override, original),
+            )
+            if original != workspace:
+                for table in ("sessions", "transcript_sync", "hook_conversations"):
+                    self._connection.execute(
+                        f"UPDATE {table} SET workspace_path=? WHERE workspace_path=?", (workspace, original)
+                    )
+
     def update_project_channel(self, workspace_path: str, channel_name: str, channel_id: str) -> None:
         with self._lock:
             self._connection.execute(
@@ -177,10 +225,11 @@ class Database:
             self._connection.commit()
 
     def remove_project(self, workspace_path: str) -> None:
-        with self._lock:
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            self._require_idle(workspace_path)
             self._connection.execute("DELETE FROM sessions WHERE workspace_path=?", (workspace_path,))
             self._connection.execute("DELETE FROM projects WHERE workspace_path=?", (workspace_path,))
-            self._connection.commit()
 
     def list_projects(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -313,9 +362,7 @@ class Database:
 
     def list_running_sessions(self) -> list[dict[str, Any]]:
         with self._lock:
-            return self._fetchall(
-                "SELECT * FROM sessions WHERE status='running' OR is_active=1 ORDER BY id"
-            )
+            return self._fetchall("SELECT * FROM sessions WHERE status='running' OR is_active=1 ORDER BY id")
 
     def reset_running_sessions(self) -> None:
         with self._lock:
@@ -324,15 +371,14 @@ class Database:
             )
             self._connection.commit()
 
-    def list_sessions(self) -> list[dict[str, Any]]:
+    def list_sessions(self, workspace_path: str | None = None) -> list[dict[str, Any]]:
+        query = "SELECT * FROM sessions"
+        args = ()
+        if workspace_path is not None:
+            query += " WHERE workspace_path=?"
+            args = (workspace_path,)
         with self._lock:
-            return self._fetchall(
-                """
-                SELECT id, workspace_path, channel_id, thread_ts, cursor_chat_id, pid, is_active, status, last_active_at
-                FROM sessions
-                ORDER BY last_active_at DESC
-                """
-            )
+            return self._fetchall(query + " ORDER BY last_active_at DESC, id DESC", args)
 
     def get_transcript_state(self, transcript_file: str) -> dict[str, Any] | None:
         with self._lock:
@@ -467,17 +513,7 @@ class Database:
             self._connection.commit()
 
     def list_sessions_for_project(self, workspace_path: str) -> list[dict[str, Any]]:
-        with self._lock:
-            return self._fetchall(
-                """
-                SELECT id, workspace_path, channel_id, thread_ts, cursor_chat_id,
-                       pid, is_active, status, created_at, last_active_at
-                FROM sessions
-                WHERE workspace_path=?
-                ORDER BY last_active_at DESC
-                """,
-                (workspace_path,),
-            )
+        return self.list_sessions(workspace_path)
 
     def set_project_model_override(self, workspace_path: str, model_override: str | None) -> bool:
         with self._lock:
