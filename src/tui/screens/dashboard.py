@@ -17,6 +17,7 @@ from textual.widgets import DataTable, Footer, Input, Static
 from tui.screens.add_project import AddProjectScreen, ProjectFormResult
 from tui.screens.confirm import ConfirmScreen
 from tui.screens.help import HelpScreen
+from tui.screens.profiles import ProfilesScreen
 from tui.screens.model_select import ModelSelectScreen, ModelSelectionResult
 from tui.screens.sessions import SessionDetails, SessionExplorerController, SessionExplorerScreen
 from tui.screens.type_confirm import TypeConfirmScreen, clear_history_prompt
@@ -29,6 +30,7 @@ class Project:
     path: str
     channel: str
     model_override: str | None
+    profile_display: str = ""
 
 
 @dataclass(frozen=True)
@@ -68,6 +70,7 @@ class DashboardScreen(Screen):
         ("a", "add_project", "Add"),
         ("c", "chat_sessions", "History"),
         ("m", "model", "Model"),
+        ("p", "profiles", "Profiles"),
         ("slash", "search", "Search"),
         Binding("tab", "cycle(1)", "Next panel", show=False),
         Binding("shift+tab", "cycle(-1)", "Previous panel", show=False),
@@ -80,6 +83,7 @@ class DashboardScreen(Screen):
         Binding("s", "stop", "Stop workspace", show=False),
         Binding("space", "pause", "Pause", show=False),
         Binding("x", "clear_db", "Clear history", show=False),
+        Binding("b", "review_command", "Review command", show=False),
         Binding("r", "refresh", "Refresh", show=False),
         Binding("escape", "clear_search", "Clear search", show=False),
     ]
@@ -96,7 +100,7 @@ class DashboardScreen(Screen):
         self._panel = 1
         self._last_error = ""
         self.projects = RecordTable(
-            ("Workspace", 10, 4), ("Channel", 9, 3), ("Model", 9, 3), id="projects-table"
+            ("Workspace", 10, 4), ("Channel", 9, 3), ("CLI / Model", 9, 3), id="projects-table"
         )
         self.sessions = RecordTable(
             ("ID", 4, 0),
@@ -163,8 +167,12 @@ class DashboardScreen(Screen):
         if width >= 63 and not self.has_class("compact"):
             stats.append(f"{len(self._sessions)} active   ", "bold #e5edf7")
             stats.append(f"{sum(s.queued for s in self._sessions.values())} queued   ", MUTED)
-        stats.append("Model ", MUTED)
-        stats.append(self._model, LILAC)
+        selected = self._projects.get(self.projects.selected_id)
+        if selected and selected.profile_display:
+            stats.append(selected.profile_display, LILAC)
+        else:
+            stats.append("Model ", MUTED)
+            stats.append(self._model, LILAC)
         line.pad_right(max(0, width - line.cell_len - stats.cell_len - 2))
         line.append_text(stats)
         self.query_one("#summary", Static).update(line)
@@ -213,10 +221,12 @@ class DashboardScreen(Screen):
             p.id: [
                 Text(project_name(p.path), "bold"),
                 Text(p.channel, LILAC),
-                Text(f"◆ {p.model_override}", AMBER) if p.model_override else Text(self._model, MUTED),
+                Text(p.profile_display, AMBER if "◆" in p.profile_display else MINT) if p.profile_display else (
+                    Text(f"◆ {p.model_override}", AMBER) if p.model_override else Text(self._model, MUTED)
+                ),
             ]
             for p in self._projects.values()
-            if term in f"{p.path} {p.channel} {p.model_override or self._model}".casefold()
+            if term in f"{p.path} {p.channel} {p.profile_display} {p.model_override or self._model}".casefold()
         }
         session_rows = {}
         for s in self._sessions.values():
@@ -268,7 +278,10 @@ class DashboardScreen(Screen):
 
     def _show_selection(self) -> None:
         project = self._projects.get(self.projects.selected_id)
-        self.query_one("#project-path", Static).update(project.path if project else "")
+        self.query_one("#project-path", Static).update(
+            (project.path + (f"  ·  {project.profile_display}" if project.profile_display else ""))
+            if project else ""
+        )
         session = self._sessions.get(self.sessions.selected_id)
         detail = self.query_one("#session-path", Static)
         if session and session.thread_ts:
@@ -280,6 +293,7 @@ class DashboardScreen(Screen):
 
     def on_data_table_row_highlighted(self) -> None:
         self._show_selection()
+        self._summary()
 
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
         if event.data_table is self.projects:
@@ -488,7 +502,42 @@ class DashboardScreen(Screen):
                 ),
             )
 
+    def action_profiles(self) -> None:
+        store = getattr(self._controller, "profiles", None)
+        if store is None:
+            self.notify("Profiles require an active local routing policy.")
+            return
+        project = self._projects.get(self.projects.selected_id)
+        self.app.push_screen(ProfilesScreen(store, project.path if project else None),
+                             lambda key: self._log(f"Saved profile changes · {key}") if key else None)
+
     def action_model(self) -> None:
+        store = getattr(self._controller, "profiles", None)
+        if store:
+            project = self._selected_project()
+            if not project:
+                return
+            selected = store.project_model(project.path)
+            if selected:
+                route, current = selected
+                scope = f"{project.channel} · {route.profile.name}"
+
+                def save(result: ModelSelectionResult | None) -> None:
+                    if result:
+                        self._run(
+                            "Saving model…",
+                            lambda: store.save_model(route, result.model),
+                            lambda _: self._log(f"{scope} · Default model set to {result.model}"),
+                        )
+
+                self.app.push_screen(
+                    ModelSelectScreen(list(route.profile.models), current, scope=scope), save
+                )
+                return
+            if not store.binding(project.path):
+                self.notify("Press p to bind a CLI profile first.")
+                return
+
         def show(options: list[str]) -> None:
             self.app.push_screen(ModelSelectScreen(options, self._model), self._on_model_selected)
 
@@ -509,6 +558,32 @@ class DashboardScreen(Screen):
         self.app.push_screen(
             TypeConfirmScreen(message=clear_history_prompt()),
             self._on_clear_db_confirmed,
+        )
+
+    def action_review_command(self) -> None:
+        if self._busy:
+            self.notify(self._busy)
+            return
+        drafts = getattr(self._controller, "drafts", None)
+        draft = drafts.pending_command() if drafts else None
+        if draft is None:
+            self.notify("No local command pending.")
+            return
+
+        def decide(approved: bool) -> None:
+            self._run(
+                "Checking command…" if approved else "Discarding command…",
+                lambda: self._controller.review_command(draft, approved),
+                lambda result: self.notify(result, markup=False, timeout=12),
+            )
+
+        self.app.push_screen(
+            TypeConfirmScreen(
+                f"Channel {draft.channel}\nIn {draft.directory}\n\n{draft.command}\n\n"
+                "Only run a command you wrote and recognize. It will have your Mac account’s access.",
+                confirm_word="RUN", title="Run locally with /bin/sh",
+            ),
+            decide,
         )
 
     def _on_clear_db_confirmed(self, confirmed: bool) -> None:

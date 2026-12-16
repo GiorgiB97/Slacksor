@@ -5,8 +5,8 @@
 <h1 align="center">Slacksor</h1>
 
 <p align="center">
-  A local Python bridge between Slack and the <code>cursor agent</code> CLI.<br/>
-  Send a message in Slack, get a full Cursor Agent response back in the same thread.
+  A local Slack bridge for Grok Build, Codex, Claude Code and legacy Cursor.<br/>
+  Select an approved CLI profile per project or Slack thread.
 </p>
 
 ---
@@ -15,123 +15,46 @@
 
 ![Slacksor dashboard showing sample projects, active sessions and activity](assets/dashboard.png)
 
-After [installing dependencies](INSTRUCTIONS.md#install-dependencies), run `./start.sh demo` to try the dashboard offline. It uses sample sessions in memory. Changes disappear when you quit. It skips Slack, Cursor, the local database file and hook setup.
+After [installing dependencies](INSTRUCTIONS.md#install-dependencies), run `./start.sh demo` to try the dashboard offline. It uses sample sessions in memory. Changes disappear when you quit. It skips Slack, external CLIs, the local database file and hook setup.
 
-Use `./start.sh` for the live bridge. Press `a` to map a directory to a channel, `/` to filter, `c` to browse chat history or `h` for [all keyboard shortcuts](INSTRUCTIONS.md#tui-key-bindings). A gold diamond marks a project model override.
+## Getting started
 
-## How It Works
+Read the [setup instructions](INSTRUCTIONS.md) and [profile and upgrade guide](PROFILES.md) before enabling Socket Mode. Leave existing credentials in their current locations. Run the following checks with the project virtual environment active.
 
-Slacksor maps local workspace paths to Slack channels. When a message arrives in a mapped channel, it spawns a headless `cursor agent` subprocess, streams the output, and posts the result back into the Slack thread.
-
-- **Slack Socket Mode** -- no public URL or webhook needed
-- **Thread-based sessions** -- top-level message starts a new chat, replies resume it via `--resume <chat_id>`
-- **One agent per workspace** -- concurrent messages are queued; `stop` / `exit` terminates the running process
-- **Bot presence** -- bot shows online/offline based on whether the bridge is running
-- **SQLite persistence** -- sessions survive restarts; orphaned processes are recovered on launch
-
-## Features
-
-- Spawn `cursor agent` headlessly with `--print --output-format stream-json`
-- Chunked Slack output with Markdown formatting
-- Completion reaction on thread root
-- Auto-install Cursor user hooks (`beforeSubmitPrompt`, `afterAgentResponse`) for IDE sync
-- Mirror IDE chat transcripts into Slack threads
-- Cursor command integration (`/review`, `/tests`, etc.) via `.cursor/commands/`
-- Shell command passthrough (`!git log`, `!ls`, etc.)
-- Desktop screenshot uploads (`screen` / `screenshot`)
-- TUI dashboard (Textual) or headless `serve` mode
-- Slack thread/message referencing -- paste a Slack URL to include that conversation as context
-- Per-project model overrides
-
-## Bridge Commands
-
-Commands intercepted by the bridge (not forwarded to the AI):
-
-**General**
-
-| Command | Description |
-|---|---|
-| `help` | Show available commands |
-| `ping` | Check bridge status, uptime, queue depth |
-| `model` | Show current model and available options |
-| `model <name>` | Set default model for new requests |
-| `model-override <name>` | Set per-project model override (use `clear` to remove) |
-| `stop` / `exit` | Terminate the active agent session |
-| `screen` / `screenshot` | Capture the desktop and upload it to the thread |
-| `!<cmd>` | Run a shell command in the workspace (e.g. `!npm test`) |
-| `/<cmd>` | Use a Cursor command file (`.cursor/commands/<cmd>.md`) |
-
-**Git**
-
-| Command | Description |
-|---|---|
-| `status` | Show `git status` for the workspace |
-| `branch` | Show git branches with current branch highlighted |
-| `checkout <name>` | Switch to a branch; creates it if it doesn't exist |
-| `diff` | Show git diff summary (changed lines per file) |
-| `log` | Last 15 commits in oneline format |
-| `last` | Last commit with file-level stats |
-| `stash` | Show the last 15 stash entries |
-| `stash <n>` | Apply `stash@{n}` to the working tree |
-| `pull` | Pull current branch from origin |
-| `blame <file>` | Show `git blame` for a file |
-| `conflicts` | List files with merge conflicts |
-| `whoami` | Show git user.name and user.email |
-
-**Workspace**
-
-| Command | Description |
-|---|---|
-| `ls` | List files in the workspace (`ls -la`) |
-| `dir` | Show the workspace directory path |
-
-## Getting Started
-
-Run `./start.sh` to get going. It prompts for any missing environment variables (Slack tokens, preferences) and lets you choose between TUI and headless mode. Alternatively, copy `.env.example` to `.env` and fill it out manually. All Python source lives under `src/`.
-
-For full setup instructions (Slack app creation, required scopes, Socket Mode, all configuration options, launchd auto-start), see **[INSTRUCTIONS.md](INSTRUCTIONS.md)**.
-
-## Architecture
-
-```
-Slack Channel  <--Socket Mode-->  Slacksor  <--subprocess-->  cursor agent CLI
-                                     |
-                                  SQLite DB
-                                (projects, sessions,
-                                 transcripts, hooks)
+```sh
+python src/slacksor.py init-policy --help
+python src/slacksor.py doctor
+python src/slacksor.py demo
+python -m pytest -q
 ```
 
-**Data model:**
-- `projects` -- workspace path to Slack channel mapping
-- `sessions` -- thread to `cursor_chat_id` mapping, status, pid
-- `transcript_sync` -- IDE transcript file checkpoints
-- `hook_conversations` -- Cursor `conversation_id` to Slack thread mapping
+## How it works
 
-**Key modules** (all under `src/`):
-- `slacksor.py` -- entrypoint, CLI parser, runtime lifecycle
-- `slack_handlers.py` -- Slack event routing and bridge commands
-- `session_manager.py` -- agent process lifecycle per workspace
-- `cursor_agent.py` -- `cursor agent` subprocess wrapper and stream-json parser
-- `db.py` -- SQLite schema and queries
-- `transcript_watcher.py` -- IDE transcript mirroring
-- `tui/` -- Textual dashboard
+- The owner’s ordinary messages enter over Slack Socket Mode. Local policy pins workspace, app, owner, channel and checkout.
+- Press **p** on the dashboard to add or edit profiles and assign a project default. The bridge queues work per checkout. Different projects can run concurrently.
+- Type **cli** in Slack for approved choices. **cli NAME** persists in that thread and **cli clear** returns to its default. **model** and **model-override** select models. Use **stop** in the active thread to cancel.
+- Each profile keeps its own native session. Only missing confirmed turns are transferred within the project’s approved domain. The CLI runs in the existing checkout, with its native permissions. Account routing leaves filesystem enforcement to the provider and OS.
+- An optional [private channel](PROFILES.md#local-command-review) can send `!command` drafts to the Mac. Press **b** to review, then type `RUN` locally. Command output stays on the Mac. Screenshots and unverified history remain disabled.
 
-## Cursor Hooks Sync
+## Moving from Cursor to Grok Build
 
-On startup, Slacksor installs user-level hook files if they are missing:
+The [Grok Build upgrade](https://docs.grok.com/build/whats-new) can redirect `agent` and `cursor-agent` to Grok. Slacksor stops a legacy Cursor request if it detects this change. Grok has its own login check, models and session IDs.
 
-- `~/.cursor/hooks.json`
-- `~/.cursor/hooks/slacksor_sync.py`
+1. Check `grok --version` for 2.x. Run `grok whoami --format json` locally. If signed out, run `grok login` and check again.
+2. After [offline setup](PROFILES.md#offline-setup-for-existing-installs), highlight a mapped project and press **p**. Add a **Grok Build** profile named `grok` with the expected email and matching team ID if present. Choose **Make default** and save with **Ctrl+S**. Leave the model on `auto` or enter approved model IDs and use **m** to select one.
+3. Detach the old Cursor profile from the project if its executable now runs Grok. Run `python src/slacksor.py doctor --policy "$HOME/.slacksor/policy.json"` with your actual policy path. Start a new Slack thread and send `cli` to confirm the default. Use `cli grok` for an explicit thread switch.
 
-The hook script captures `beforeSubmitPrompt` and `afterAgentResponse` events, writing them to `~/.cursor/slacksor-hook-events.jsonl`. Slacksor consumes these events to mirror IDE conversations into Slack threads, so replies in Slack can resume the same IDE chat.
+## Claude Code with multiple organizations
 
-Disable with `SLACKSOR_ENABLE_CURSOR_HOOKS_SYNC=false`.
+1. For each organization, put only `ANTHROPIC_API_KEY=…` in a separate private `.env` (0600) outside Git. Use a private parent directory (0700) and a separate Claude config directory per organization.
+2. Press **p** on the mapped project. Choose Claude Code, enter a unique domain, the organization UUID, both absolute paths and the checkout ID from `python src/slacksor.py repo-id /absolute/path/to/repo`. Leave email blank and select **Make default**.
+3. Run `python src/slacksor.py doctor --policy "$HOME/.slacksor/policy.json"` with your actual policy path. Each Claude turn checks the selected key’s organization before sending the prompt. This uses [API billing](PROFILES.md#claude-api-keys-per-organization). Your terminal login stays unchanged.
 
 ## Requirements
 
-- Python 3.11+
-- `cursor` CLI installed and authenticated
-- A Slack workspace where you can create apps
+- Python 3.11+ and the dependencies in requirements.txt
+- A supported CLI with a verified login or Claude API profile
+- A Slack application with Socket Mode
 
 ## License
 

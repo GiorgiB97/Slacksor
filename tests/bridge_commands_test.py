@@ -65,16 +65,11 @@ def test_parse_model_command_does_not_match_bang() -> None:
     assert is_model is False
 
 
-def test_bridge_help_text_mentions_shell_commands() -> None:
+def test_bridge_help_text_requires_local_review():
     text = bridge_help_text("auto")
-    assert "!<command>" in text
-    assert "!git status" in text
-
-
-def test_bridge_help_text_mentions_slash_commands() -> None:
-    text = bridge_help_text("auto")
-    assert "/<command>" in text
-    assert "/review" in text
+    assert "local review" in text
+    assert "!<command>" not in text
+    assert "/cli" in text and "/model" in text
 
 
 def test_extract_slash_commands_single() -> None:
@@ -218,16 +213,6 @@ def test_is_status_command() -> None:
     assert is_status_command("") is False
 
 
-def test_bridge_help_text_mentions_branch() -> None:
-    text = bridge_help_text("auto")
-    assert "branch" in text
-
-
-def test_bridge_help_text_mentions_status() -> None:
-    text = bridge_help_text("auto")
-    assert "status" in text
-
-
 def test_is_diff_command() -> None:
     assert is_diff_command("diff") is True
     assert is_diff_command("/diff") is False
@@ -236,11 +221,6 @@ def test_is_diff_command() -> None:
     assert is_diff_command("diffs") is False
     assert is_diff_command("git diff") is False
     assert is_diff_command("") is False
-
-
-def test_bridge_help_text_mentions_diff() -> None:
-    text = bridge_help_text("auto")
-    assert "diff" in text
 
 
 def test_parse_checkout_command_bare() -> None:
@@ -368,20 +348,6 @@ def test_is_conflicts_command() -> None:
     assert is_conflicts_command("/conflicts") is False
     assert is_conflicts_command("CONFLICTS") is True
     assert is_conflicts_command("conflict") is False
-
-
-def test_bridge_help_text_mentions_new_commands() -> None:
-    text = bridge_help_text("auto")
-    assert "checkout" in text
-    assert "stash" in text
-    assert "pull" in text
-    assert "ls" in text
-    assert "dir" in text
-    assert "log" in text
-    assert "last" in text
-    assert "whoami" in text
-    assert "blame" in text
-    assert "conflicts" in text
 
 
 def test_bridge_help_text_omits_removed_commands() -> None:

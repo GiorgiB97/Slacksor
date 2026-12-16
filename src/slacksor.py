@@ -4,6 +4,12 @@ import argparse
 from collections import deque
 from contextlib import ExitStack
 import logging
+import os
+import selectors
+import signal
+import sqlite3
+import stat
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -14,9 +20,11 @@ from slack_bolt.adapter.socket_mode import SocketModeHandler
 from slack_sdk import WebClient
 
 from config import AppConfig, load_config
-from cursor_hooks_sync import CursorHookEventWatcher, ensure_cursor_hook_files
-from cursor_agent import CursorAgentClient, CursorBinaryNotFoundError, cursor_cli_binary_from_env
+from cursor_agent import CursorAgentClient, cursor_cli_binary_from_env
 from db import Database
+from policy import CLI_NAMES, PERSONAL_CLIS, Policy, Route, repository_id
+from profiles import ProfileStore, initialize_policy
+from providers import Unavailable, identity, local_binary, ready
 from keep_awake import create_inhibitor
 from bridge_commands import (
     SUPPORTED_MODELS,
@@ -25,10 +33,16 @@ from bridge_commands import (
     validate_or_normalize_model,
 )
 from session_manager import SessionManager
-from slack_handlers import SlackClientAdapter, SlackEventRouter
-from transcript_watcher import TranscriptWatcher
+from slack_handlers import CommandDraft, SlackClientAdapter, SlackEventRouter
 from tui.app import run as run_tui_app
 from tui.screens.dashboard import DashboardController, Project, Session
+
+
+MISSING_POLICY = (
+    "Set SLACKSOR_POLICY to a private policy before starting Socket Mode. "
+    "Run 'python src/slacksor.py init-policy --help' (or 'sc init-policy --help') "
+    "to set up your verified IDs offline. See PROFILES.md."
+)
 
 
 class ChannelDirectory(Protocol):
@@ -63,6 +77,8 @@ class RuntimeController(DashboardController):
         self._cursor_client = cursor_client
         self._logger = logger
         self.demo = False
+        self.profiles: ProfileStore | None = None
+        self.drafts: SlackEventRouter | None = None
         self._connected = connected
         self._runtime_logs: deque[str] = deque(maxlen=1000)
         self._runtime_logs_lock = threading.Lock()
@@ -71,12 +87,22 @@ class RuntimeController(DashboardController):
     def is_connected(self) -> bool | None:
         return self._connected() if self._connected else None
 
+    def review_command(self, draft: CommandDraft, approved: bool) -> str:
+        """Dashboard action only. Neither commands nor their output go to Slack or the logs."""
+        try:
+            if not self.drafts or not self.drafts.resolve_command(draft, approved):
+                return "Command discarded."
+            return _run_locally(draft)
+        except Exception:
+            return "Unable to verify or run the local command."
+
     def get_projects(self) -> list[Project]:
         projects: list[Project] = []
         for row in self._db.list_projects():
             projects.append(
                 Project(
                     id=str(row["workspace_path"]),
+                    profile_display=self.profiles.display(row) if self.profiles else "",
                     path=str(row["workspace_path"]),
                     channel=f"#{row['channel_name']}",
                     model_override=(
@@ -164,6 +190,14 @@ class RuntimeController(DashboardController):
         self._logger.info("Default model changed to %s", resolved)
 
     def list_model_options(self) -> list[str]:
+        # The shared catalog is for legacy personal Cursor only. Other profiles use
+        # policy-approved IDs and must never invoke the old "cursor agent models" path.
+        if self.profiles and not any(
+            profile.legacy_models
+            for project in self.profiles.router.policy.projects.values()
+            for profile in project.profiles.values()
+        ):
+            return []
         cached = self._db.get_model_options_cache()
         if cached:
             return cached
@@ -208,6 +242,42 @@ class RuntimeController(DashboardController):
         return values
 
 
+def _run_locally(draft: CommandDraft) -> str:
+    env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin", "HOME": str(Path.home()),
+           "LANG": "en_US.UTF-8"}
+    # Keep only a small local preview, draining the pipe even after the limit.
+    with subprocess.Popen(
+        ["/bin/sh", "-c", draft.command], cwd=draft.directory, env=env,
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        start_new_session=True, close_fds=True,
+    ) as proc, selectors.DefaultSelector() as poll:
+        assert proc.stdout
+        deadline = time.monotonic() + 30
+        preview = bytearray()
+        try:
+            poll.register(proc.stdout, selectors.EVENT_READ)
+            while poll.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not poll.select(remaining):
+                    raise TimeoutError
+                block = os.read(proc.stdout.fileno(), 16384)
+                if not block:
+                    break
+                preview.extend(block[:1025 - len(preview)])
+            status = proc.wait(timeout=max(0, deadline - time.monotonic()))
+        except (TimeoutError, subprocess.TimeoutExpired):
+            return "Local command timed out after 30 seconds."
+        finally:
+            if proc.returncode is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+    text = preview[:1024].decode(errors="replace")
+    safe = "".join(ch for ch in text if ch.isprintable() or ch == "\n")
+    return f"Exit {status}\n{safe}" + ("…" if len(preview) > 1024 else "")
+
+
 class SlacksorRuntime:
     def __init__(self, config: AppConfig, logger: logging.Logger) -> None:
         self.config = config
@@ -224,24 +294,7 @@ class SlacksorRuntime:
             config=config,
             logger=self._emit_log,
         )
-        self.router = SlackEventRouter(
-            db=self.db,
-            sessions=self.sessions,
-            slack_client=self.slack_adapter,
-            logger=self._emit_log,
-            model_options_provider=self.cursor.list_models,
-        )
-        self.watcher = TranscriptWatcher(
-            db=self.db,
-            web_client=self.web,
-            logger=self._emit_log,
-            only_session_backed=config.enable_cursor_hooks_sync,
-        )
-        self.hook_watcher = CursorHookEventWatcher(
-            db=self.db,
-            web_client=self.web,
-            logger=self._emit_log,
-        )
+        self.profiles: ProfileStore | None = None
         self._stop_event = threading.Event()
         self._socket_thread: threading.Thread | None = None
         self._socket_handler: SocketModeHandler | None = None
@@ -264,13 +317,29 @@ class SlacksorRuntime:
         except OSError as exc:
             self._emit_log(f"Slack presence update failed: {exc}")
 
-    def start_listener(self) -> None:
+    def start_listener(self, *, dashboard: bool = False) -> None:
+        if not self.config.policy_path:
+            raise SystemExit(MISSING_POLICY)
+        try:
+            policy = Policy.read(self.config.policy_path)
+        except ValueError as exc:
+            raise SystemExit(str(exc) + " See PROFILES.md.") from None
+        verified = self.web.auth_test()
+        if (verified.get("ok") is not True or verified.get("team_id") != policy.team
+                or not verified.get("bot_id") or not verified.get("user_id")
+                or verified["user_id"] == policy.owner):
+            raise SystemExit("Slack bot workspace verification failed.")
+        self.router = SlackEventRouter(self.db, self.sessions, self.slack_adapter, self._emit_log,
+                                       policy, verified["user_id"], dashboard=dashboard)
+        self.profiles = ProfileStore(self.config.policy_path, self.sessions, self.router, self.db)
         app = SlackBoltApp(token=self.config.slack_bot_token)
 
         @app.event("message")
-        def _on_message(event: dict[str, Any], say: Any) -> None:
-            del say
-            self.router.handle_message_event(event)
+        def _on_message(body: dict[str, Any]) -> None:
+            try:
+                self.router.handle_message_event(body)
+            except Exception as exc:
+                self._emit_log(f"Slack request failed ({type(exc).__name__})")
 
         handler = SocketModeHandler(app, self.config.slack_app_token)
         self._socket_handler = handler
@@ -279,30 +348,13 @@ class SlacksorRuntime:
             try:
                 handler.start()
             except Exception as exc:
-                self._emit_log(f"Slack connection failed: {exc}")
+                self._emit_log(f"Slack connection failed ({type(exc).__name__})")
 
         self._socket_thread = threading.Thread(target=_run_socket, daemon=True)
         self._socket_thread.start()
         self._set_presence("auto")
         self._sleep_inhibitor.activate()
         self._emit_log("Slack Socket Mode listener started")
-
-    def maybe_start_transcript_mirror(self) -> None:
-        if not self.config.enable_ide_transcript_mirror:
-            self._emit_log("IDE transcript mirroring disabled")
-            return
-        if self.config.enable_cursor_hooks_sync:
-            self._emit_log("IDE transcript mirroring skipped while Cursor hooks sync is enabled")
-            return
-        self.watcher.start()
-        self._emit_log("IDE transcript mirroring enabled")
-
-    def maybe_start_cursor_hooks_sync(self) -> None:
-        if not self.config.enable_cursor_hooks_sync:
-            self._emit_log("Cursor hooks sync disabled")
-            return
-        self.hook_watcher.start()
-        self._emit_log("Cursor hooks sync enabled")
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -311,34 +363,13 @@ class SlacksorRuntime:
             cleanup.callback(self.db.close)
             cleanup.callback(self._set_presence, "away")
             cleanup.callback(self._sleep_inhibitor.deactivate)
-            cleanup.callback(self.hook_watcher.stop)
-            cleanup.callback(self.watcher.stop)
             cleanup.callback(self.sessions.shutdown)
             if self._socket_handler is not None and hasattr(self._socket_handler, "close"):
                 cleanup.callback(self._socket_handler.close)
 
-    def ensure_cursor_auth(self) -> None:
-        self._emit_log("Checking Cursor Agent authentication...")
-        try:
-            ok = self.cursor.check_auth()
-        except CursorBinaryNotFoundError as exc:
-            self._emit_log(str(exc))
-            raise SystemExit(1) from exc
-        if ok:
-            self._emit_log("Cursor Agent authenticated")
-            return
-        self._emit_log(
-            "Cursor Agent is NOT authenticated. "
-            "Run 'cursor agent' in a terminal to log in, then restart slacksor."
-        )
-        raise SystemExit(1)
-
     def serve_forever(self) -> None:
-        self.ensure_cursor_auth()
         self.sessions.recover_orphans()
         self.start_listener()
-        self.maybe_start_cursor_hooks_sync()
-        self.maybe_start_transcript_mirror()
         self._emit_log("slacksor serving in headless mode")
         try:
             while not self._stop_event.is_set():
@@ -362,6 +393,18 @@ def _build_parser() -> argparse.ArgumentParser:
     remove_parser.add_argument("workspace_path")
 
     subparsers.add_parser("list-projects")
+    subparsers.add_parser("repo-id", help="Print a local checkout fingerprint").add_argument("root")
+    subparsers.add_parser("doctor", help="Check CLI identities without Slack or models").add_argument("--policy")
+    setup = subparsers.add_parser("init-policy", help="Create a private allowlist offline")
+    setup.add_argument("path", help="New policy file in an existing private directory (0700)")
+    setup.add_argument("--team", required=True, help="Verified workspace ID")
+    setup.add_argument("--owner", required=True, help="Authorized human member ID")
+    setup.add_argument("--app", required=True, help="Installed Slack app ID")
+    setup.add_argument("--general", help="Optional designated general channel ID")
+    setup.add_argument("--from-db", help="Read-only SQLite backup for specific personal mappings")
+    setup.add_argument("--cli", choices=PERSONAL_CLIS, help="Explicit personal default")
+    setup.add_argument("--personal", nargs=2, action="append", default=[], metavar=("CHANNEL","ROOT"),
+                       help="Repeat for each approved personal channel and exact checkout path")
     subparsers.add_parser("serve")
     subparsers.add_parser("demo", help="Try the TUI with isolated sample data")
     subparsers.add_parser("help")
@@ -386,14 +429,75 @@ def _configure_logging() -> logging.Logger:
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(message)s",
     )
+    logging.getLogger("slack_bolt").setLevel(logging.CRITICAL)
+    logging.getLogger("slack_sdk.socket_mode").setLevel(logging.CRITICAL)
     logging.getLogger("watchfiles").setLevel(logging.WARNING)
     logging.getLogger("watchfiles.main").setLevel(logging.WARNING)
     return logging.getLogger("slacksor")
 
 
+def _require_private_database(path: Path) -> None:
+    """An old database can predate storage of complete user and assistant turns."""
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        try:
+            info = Path(str(path) + suffix).lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise SystemExit(
+                "The database and SQLite sidecars must be private files you own (0600). "
+                "Stop other writers and use a private backup. See PROFILES.md."
+            )
+
+
 def main() -> None:
     parser = _build_parser()
     args = parser.parse_args()
+    os.umask(0o077)
+    if args.command == "init-policy":
+        try:
+            initialize_policy(Path(args.path).expanduser(), team=args.team, owner=args.owner, app=args.app,
+                              general=args.general, database=args.from_db, personal=args.personal, cli=args.cli)
+        except FileExistsError:
+            parser.error("Policy already exists. Choose a new path.")
+        except ValueError as exc:
+            parser.error(str(exc))
+        except (OSError, EOFError, sqlite3.Error):
+            parser.error("Check your private destination, database backup and local setup input.")
+        print("Created a private policy offline. Set SLACKSOR_POLICY locally to its absolute path. "
+              "Run doctor --policy PATH to verify logins. Press p in the dashboard to bind projects.")
+        return
+    if args.command == "repo-id":
+        print(repository_id(Path(args.root).expanduser()))
+        return
+    if args.command == "doctor":
+        if args.policy:
+            try:
+                policy = Policy.read(Path(args.policy).expanduser())
+            except ValueError as exc:
+                parser.error(str(exc))
+            if not policy.projects:
+                print("No agents authorized. Bind a project with p in the local dashboard.")
+            failed = False
+            for project in policy.projects.values():
+                for profile in project.profiles.values():
+                    try:
+                        ready(Route(project, profile))
+                        check = "API organization" if profile.env_file else "login"
+                        print(f"{profile.name} {check} matches. File access follows the CLI policy.")
+                    except Unavailable as exc:
+                        failed = True
+                        print(f"{profile.name} unavailable. {exc}")
+            if failed:
+                raise SystemExit(1)
+        else:
+            for cli in CLI_NAMES:
+                try:
+                    identity(cli, local_binary(cli), Path("/"))
+                    print(f"{cli} local login detected. Routing requires an approved profile.")
+                except Unavailable as exc:
+                    print(f"{cli} unavailable. {exc}")
+        return
     if args.command == "demo":
         from tui.demo import DemoServices
 
@@ -406,8 +510,10 @@ def main() -> None:
         return
     logger = _configure_logging()
     config = load_config()
-    if args.command in (None, "serve") and config.enable_cursor_hooks_sync:
-        ensure_cursor_hook_files(lambda message: logger.info("%s", message))
+    if args.command in (None, "serve"):
+        if not config.policy_path:
+            raise SystemExit(MISSING_POLICY)
+        _require_private_database(config.db_path)
     runtime = SlacksorRuntime(config=config, logger=logger)
     controller = RuntimeController(
         db=runtime.db,
@@ -480,11 +586,10 @@ def main() -> None:
         return
 
     runtime.set_ui_log_sink(controller.push_runtime_log)
-    runtime.ensure_cursor_auth()
     runtime.sessions.recover_orphans()
-    runtime.start_listener()
-    runtime.maybe_start_cursor_hooks_sync()
-    runtime.maybe_start_transcript_mirror()
+    runtime.start_listener(dashboard=True)
+    controller.profiles = runtime.profiles
+    controller.drafts = runtime.router
     run_tui_app(controller=controller, on_shutdown=runtime.stop)
 
 

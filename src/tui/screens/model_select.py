@@ -17,16 +17,21 @@ class ModelSelectionResult:
 class ModelSelectScreen(ModalScreen[ModelSelectionResult | None]):
     BINDINGS = [("escape", "cancel", "Cancel"), ("ctrl+s", "save", "Save")]
 
-    def __init__(self, options: list[str], current_model: str) -> None:
+    def __init__(self, options: list[str], current_model: str, *, scope: str = "") -> None:
         super().__init__()
-        self._options = list(dict.fromkeys(["auto", *options, current_model]))
-        self._current_model = current_model
+        self._scope = scope
+        self._options = list(dict.fromkeys(["auto", *options] + ([] if scope else [current_model])))
+        self._current_model = current_model if current_model in self._options else "auto"
 
     def compose(self) -> ComposeResult:
         with VerticalScroll(can_focus=False, id="model-select-form", classes="dialog") as form:
             form.border_title = "Default model"
             form.border_subtitle = "Ctrl+S  Save   Esc  Cancel"
-            yield Static("Applies to new requests in projects without an override.")
+            yield Static(
+                f"{self._scope} · Project overrides still take precedence."
+                if self._scope else "Applies to new requests in projects without an override.",
+                markup=False,
+            )
             yield Select(
                 options=[(Text(model), model) for model in self._options],
                 allow_blank=False,

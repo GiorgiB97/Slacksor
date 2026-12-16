@@ -4,7 +4,6 @@ import json
 import os
 import queue
 import re
-import signal
 import subprocess
 import threading
 import time
@@ -47,6 +46,7 @@ class AgentRunResult:
     result_payload: dict[str, Any] | None = None
     stderr: str = ""
     exit_code: int | None = None
+    native_id: str = ""
 
 
 def process_exists(pid: int) -> bool:
@@ -81,13 +81,14 @@ class CursorAgentClient:
                 [
                     "--workspace",
                     str(workspace_path),
-                    "--trust",
-                    "--force",
+                    "--sandbox", "enabled",
                 ]
             )
         try:
             process = subprocess.run(
                 command,
+                env={"HOME": str(Path.home()), "PATH": "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin:" + str(Path.home() / ".local/bin")},
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 check=False,
@@ -119,6 +120,8 @@ class CursorAgentClient:
         try:
             process = subprocess.run(
                 command,
+                env={"HOME": str(Path.home()), "PATH": "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin:" + str(Path.home() / ".local/bin")},
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 check=False,
@@ -127,8 +130,7 @@ class CursorAgentClient:
         except FileNotFoundError as exc:
             raise CursorBinaryNotFoundError(_cursor_binary_missing_message(self.binary)) from exc
         if process.returncode != 0:
-            stderr = process.stderr.strip()
-            raise RuntimeError(f"cursor agent models failed: {stderr}")
+            raise RuntimeError("Cursor model discovery failed")
         parsed = _parse_model_ids(process.stdout)
         if not parsed:
             raise RuntimeError("cursor agent models returned no model ids")
@@ -156,15 +158,15 @@ class CursorAgentClient:
             "stream-json",
             "--workspace",
             str(workspace_path),
-            "--trust",
-            "--force",
+            "--sandbox", "enabled", "--mode", "ask",
         ]
         if model and model.lower() != "auto":
             command.extend(["--model", model])
-        command.append(prompt)
+        command.extend(["--", prompt])
         try:
             process = subprocess.Popen(
                 command,
+                env={"HOME": str(Path.home()), "PATH": "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin:" + str(Path.home() / ".local/bin")},
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -306,8 +308,7 @@ class CursorAgentClient:
                 process.kill()
                 process.wait(timeout=3)
             return
-        if process_exists(pid):
-            os.kill(pid, signal.SIGTERM)
+        # Never signal a stale PID read from SQLite.
 
 
 def _parse_event_line(line: str) -> dict[str, Any] | None:

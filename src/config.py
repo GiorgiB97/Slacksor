@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -9,8 +9,8 @@ from dotenv import load_dotenv
 
 @dataclass(frozen=True)
 class AppConfig:
-    slack_bot_token: str
-    slack_app_token: str
+    slack_bot_token: str = field(repr=False)
+    slack_app_token: str = field(repr=False)
     db_path: Path
     session_timeout_seconds: int
     keepalive_seconds: int
@@ -18,6 +18,7 @@ class AppConfig:
     polling_interval_seconds: float
     enable_ide_transcript_mirror: bool
     enable_cursor_hooks_sync: bool
+    policy_path: Path | None = None
 
 
 def _require_env(name: str) -> str:
@@ -36,8 +37,6 @@ def load_config(dotenv_path: Path | None = None) -> AppConfig:
         dotenv_path = Path(".env")
     if dotenv_path.exists():
         load_dotenv(dotenv_path=dotenv_path)
-    else:
-        load_dotenv()
 
     db_path = Path(os.getenv("SLACKSOR_DB_PATH", "slacksor.db")).expanduser().resolve()
     session_timeout_seconds = int(os.getenv("SLACKSOR_SESSION_TIMEOUT_SECONDS", "0"))
@@ -51,7 +50,10 @@ def load_config(dotenv_path: Path | None = None) -> AppConfig:
         os.getenv("SLACKSOR_ENABLE_CURSOR_HOOKS_SYNC", "true")
     )
 
+    if post_chunk_size <= 0 or session_timeout_seconds < 0 or keepalive_seconds < 0:
+        raise ValueError("Invalid chunk size or timeout")
     return AppConfig(
+        policy_path=Path(os.environ["SLACKSOR_POLICY"]).expanduser() if os.getenv("SLACKSOR_POLICY") else None,
         slack_bot_token=_require_env("SLACK_BOT_TOKEN"),
         slack_app_token=_require_env("SLACK_APP_TOKEN"),
         db_path=db_path,

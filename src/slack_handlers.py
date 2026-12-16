@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-import os
+from dataclasses import dataclass
 import re
-import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -10,90 +10,30 @@ from typing import Any, Callable
 from slack_sdk import WebClient
 from slack_sdk.errors import SlackApiError
 
+from bridge_commands import SUPPORTED_MODELS, bridge_help_text, model_help_text
 from db import Database
-from message_translator import (
-    extract_slack_message_urls,
-    is_stop_command,
-    translate_slack_message,
-)
+from message_translator import is_stop_command, translate_slack_message
+from policy import MODEL, Policy, Project, Route
+from providers import SECRET, Unavailable, ready
 from session_manager import STOPPED_MESSAGE, SessionManager
-from bridge_commands import (
-    bridge_help_text,
-    build_slash_command_prompt,
-    extract_shell_command,
-    is_branch_command,
-    is_conflicts_command,
-    is_diff_command,
-    is_dir_command,
-    is_help_command,
-    is_last_command,
-    is_log_command,
-    is_ls_command,
-    is_ping_command,
-    is_pull_command,
-    is_screenshot_command,
-    is_shell_command,
-    is_status_command,
-    is_whoami_command,
-    model_help_text,
-    parse_blame_command,
-    parse_checkout_command,
-    parse_model_command,
-    parse_model_override_command,
-    parse_stash_command,
-    validate_or_normalize_model,
-)
 
-SHELL_COMMAND_TIMEOUT_SECONDS = 30
-SCREENSHOT_COMMAND_TIMEOUT_SECONDS = 10
-SHELL_OUTPUT_MAX_CHARS = 3500
-MAX_URL_REFERENCES = 3
-ScreenshotCapture = Callable[[Path], None]
-
-
-def _sanitize_filename_part(value: str) -> str:
-    sanitized = re.sub(r"[^A-Za-z0-9._-]+", "-", value.strip())
-    sanitized = sanitized.strip(".-_")
-    return sanitized or "workspace"
-
-
-def _default_screenshot_dir() -> Path:
-    configured = os.getenv("SLACKSOR_SCREENSHOT_DIR", "").strip()
-    if configured:
-        return Path(configured).expanduser().resolve()
-    return (Path("/tmp") / "slacksor" / "screenshots").resolve()
-
-
-def _screenshot_path_for_workspace(workspace_path: str, screenshot_dir: Path) -> Path:
-    project_name = _sanitize_filename_part(Path(workspace_path).name)
-    return screenshot_dir / f"screenshot-{project_name}.png"
-
-
-def _screencapture_args(path: Path) -> list[str]:
-    """Build argv for screencapture. Optional SLACKSOR_SCREENSHOT_DISPLAY sets -D (1-based)."""
-    raw = os.getenv("SLACKSOR_SCREENSHOT_DISPLAY", "").strip()
-    args = ["screencapture", "-x"]
-    if raw:
-        if not raw.isdigit() or int(raw) < 1:
-            raise RuntimeError(
-                f"SLACKSOR_SCREENSHOT_DISPLAY must be a positive integer (display index for screencapture -D), got {raw!r}"
-            )
-        args.extend(["-D", raw])
-    args.append(str(path))
-    return args
-
-
-def _capture_desktop_screenshot(path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    result = subprocess.run(
-        _screencapture_args(path),
-        capture_output=True,
-        text=True,
-        timeout=SCREENSHOT_COMMAND_TIMEOUT_SECONDS,
-    )
-    if result.returncode != 0:
-        error = result.stderr.strip() or result.stdout.strip() or "unknown error"
-        raise RuntimeError(error)
+LOCAL_ONLY = {
+    "screen",
+    "screenshot",
+    "checkout",
+    "stash",
+    "pull",
+    "blame",
+    "conflicts",
+    "whoami",
+    "branch",
+    "diff",
+    "status",
+    "last",
+    "ls",
+    "log",
+    "dir",
+}
 
 
 class SlackClientAdapter:
@@ -103,7 +43,36 @@ class SlackClientAdapter:
         self._presence_disabled = False
 
     def post_message(self, channel_id: str, text: str, thread_ts: str | None = None) -> None:
-        self._web.chat_postMessage(channel=channel_id, text=text, thread_ts=thread_ts)
+        self._web.chat_postMessage(
+            channel=channel_id,
+            text=text,
+            thread_ts=thread_ts,
+            mrkdwn=False,
+            unfurl_links=False,
+            unfurl_media=False,
+            parse="none",
+        )
+
+    def local_channel(self, channel_id: str, team: str, *, private: bool = False) -> bool:
+        info = self._web.conversations_info(channel=channel_id)["channel"]
+        if private and (
+            info.get("is_private") is not True
+            or not (info.get("is_channel") is True or info.get("is_group") is True)
+            or info.get("is_im") or info.get("is_mpim")
+            or info.get("pending_shared") or info.get("pending_connected_team_ids")
+            or any(t != team for t in info.get("shared_team_ids", []))
+        ):
+            return False
+        return (
+            info.get("id") == channel_id
+            and info.get("is_member") is True
+            and info.get("is_shared") is False
+            and not info.get("is_org_shared")
+            and not info.get("is_ext_shared")
+            and not info.get("is_pending_ext_shared")
+            and not info.get("is_archived")
+            and info.get("context_team_id", team) == team
+        )
 
     def upload_file(
         self,
@@ -170,12 +139,14 @@ class SlackClientAdapter:
                     continue
                 ts = msg.get("ts")
                 text = msg.get("text") or ""
-                out.append({
-                    "ts": str(ts) if ts else "",
-                    "user": msg.get("user"),
-                    "bot_id": msg.get("bot_id"),
-                    "text": str(text),
-                })
+                out.append(
+                    {
+                        "ts": str(ts) if ts else "",
+                        "user": msg.get("user"),
+                        "bot_id": msg.get("bot_id"),
+                        "text": str(text),
+                    }
+                )
             cursor = response.get("response_metadata", {}).get("next_cursor")
             if not cursor:
                 break
@@ -242,740 +213,350 @@ def _format_uptime(seconds: float) -> str:
     return " ".join(parts)
 
 
+@dataclass(frozen=True, repr=False)
+class CommandDraft:
+    command: str
+    directory: Path
+    channel: str
+    expires: float
+
+
+def _original_command(event: dict) -> str | None:
+    """Restrict drafts to plain client messages. Slack identity alone cannot authorize execution."""
+    if (
+        event.get("channel_type") != "group"
+        or not re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", str(event.get("client_msg_id")))
+        or set(event) - {
+            "type", "text", "user", "channel", "channel_type", "ts", "event_ts", "thread_ts",
+            "parent_user_id", "client_msg_id", "team", "team_id", "source_team", "user_team",
+            "blocks", "user_profile",
+        }
+    ):
+        return None
+    # Decode only Slack's three escapes, once. Never translate mentions, URLs or smart quotes.
+    raw = event["text"]
+    if not raw.startswith("!") or "<" in raw or ">" in raw:
+        return None
+    text = raw.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+    if "blocks" in event:
+        match event["blocks"]:
+            case [{"type": "rich_text", "elements": [{"type": "rich_text_section", "elements": [
+                {"type": "text", "text": visible, **extra}
+            ]}]}] if visible == text and not extra:
+                pass
+            case _:
+                return None
+    command = text[1:].strip(" ")
+    if not command or len(command) > 2048 or not command.isprintable() or SECRET.search(command):
+        return None
+    return command
+
+
 class SlackEventRouter:
+    """Receives full envelopes exclusively from the authenticated Socket Mode callback."""
+
     def __init__(
         self,
         db: Database,
         sessions: SessionManager,
         slack_client: SlackClientAdapter,
         logger: Callable[[str], None],
-        model_options_provider: Callable[[], list[str]] | None = None,
-        screenshot_dir: Path | None = None,
-        screenshot_capture: ScreenshotCapture | None = None,
+        policy: Policy,
+        bot_user: str,
+        *,
+        dashboard: bool = False,
     ) -> None:
         self._db = db
         self._sessions = sessions
         self._slack = slack_client
         self._logger = logger
-        self._model_options_provider = model_options_provider
-        self._screenshot_dir = screenshot_dir or _default_screenshot_dir()
-        self._screenshot_capture = screenshot_capture or _capture_desktop_screenshot
-        self._model_cache_ttl_seconds = 15 * 60
-        self._started_at = time.time()
+        self.bot_user = bot_user
+        self._dashboard = dashboard
+        self._draft: CommandDraft | None = None
+        self._started_at = time.monotonic()
+        self._lock = threading.RLock()
+        self.update_policy(policy)
 
-    def _get_model_options(self) -> list[str] | None:
-        cached = self._db.get_model_options_cache()
-        if cached:
-            return cached
-        if self._model_options_provider is None:
-            return None
-        try:
-            options = self._model_options_provider()
-            if options:
-                self._db.set_model_options_cache(options, ttl_seconds=self._model_cache_ttl_seconds)
-                return list(options)
-        except Exception as exc:
-            self._logger(f"Model options refresh failed: {exc}")
-        stale = self._db.get_model_options_cache(include_expired=True)
-        if stale:
-            return stale
-        return None
+    def update_policy(self, policy: Policy) -> None:
+        with self._lock:
+            self._draft = None
+            self._db.reconcile_profiles(
+                {
+                    project.scope: {name: p.fingerprint for name, p in project.profiles.items()}
+                    for project in policy.projects.values()
+                }
+            )
+            self.policy = policy
 
-    def _build_thread_context(
-        self, channel_id: str, thread_ts: str, message_ts: str, current_prompt: str
-    ) -> str | None:
-        """Fetch thread replies before the current message and format as context for the agent."""
-        try:
-            replies = self._slack.get_thread_replies(channel_id, thread_ts)
-        except SlackApiError as exc:
-            if self._logger is not None:
-                self._logger(f"Failed to fetch thread replies: {exc}")
-            return None
-        lines: list[str] = []
-        for msg in replies:
-            ts = msg.get("ts") or ""
-            if ts == message_ts:
-                continue
-            text = (msg.get("text") or "").strip()
-            if not text:
-                continue
-            translated = translate_slack_message(text)
-            if not translated:
-                continue
-            if msg.get("bot_id"):
-                lines.append(f"Agent: {translated}")
-            else:
-                lines.append(f"User: {translated}")
-        if not lines:
-            return None
-        return "Context from this Slack thread:\n\n" + "\n\n".join(lines)
+    def pending_command(self) -> CommandDraft | None:
+        with self._lock:
+            if self._draft and time.monotonic() >= self._draft.expires:
+                self._draft = None
+            return self._draft
 
-    def _resolve_slack_url_references(self, text: str) -> tuple[str, str | None]:
-        """Find Slack message URLs in text, fetch their content, and return (context, error).
+    def _draft_directory(self, channel: str) -> Path | None:
+        project = self.policy.projects.get(channel)
+        mapping = self._db.get_project_by_channel_id(channel)
+        if project:
+            return project.root if project.domain == "personal" and project.mapped(mapping) else None
+        if channel == self.policy.general:
+            return Path.home() if mapping and mapping["workspace_path"] == str(Path.home()) else None
+        # A dedicated private channel can submit drafts without acquiring any project access.
+        return Path.home() if not mapping else None
 
-        Thread URLs (with thread_ts) return the entire thread.
-        Message URLs return the linked message and all follow-up messages in the thread.
-        At most MAX_URL_REFERENCES unique URLs are allowed.
-        """
-        refs = extract_slack_message_urls(text)
-        if not refs:
-            return "", None
-
-        unique_refs = []
-        seen: set[str] = set()
-        for ref in refs:
-            dedup_key = f"{ref.channel_id}:{ref.thread_ts or ref.message_ts}"
-            if dedup_key not in seen:
-                seen.add(dedup_key)
-                unique_refs.append(ref)
-
-        if len(unique_refs) > MAX_URL_REFERENCES:
-            return "", (
-                f"Too many URL references ({len(unique_refs)}). "
-                f"Please use at most {MAX_URL_REFERENCES}."
+    def resolve_command(self, draft: CommandDraft, approved: bool) -> bool:
+        """Consume exactly the draft shown on the dashboard, even on cancellation or error."""
+        with self._lock:
+            if self.pending_command() is not draft:
+                return False
+            self._draft = None
+            return (
+                approved and self._dashboard and self.policy.shell_channel == draft.channel
+                and self._slack.local_channel(draft.channel, self.policy.team, private=True)
+                and self._draft_directory(draft.channel) == draft.directory
+                and time.monotonic() < draft.expires
             )
 
-        blocks: list[str] = []
-        for ref in unique_refs:
-            try:
-                thread_ts = ref.thread_ts or ref.message_ts
-                replies = self._slack.get_thread_replies(ref.channel_id, thread_ts)
-                if not replies:
-                    continue
-
-                if ref.thread_ts is None:
-                    replies = [m for m in replies if (m.get("ts") or "") >= ref.message_ts]
-
-                lines: list[str] = []
-                for msg in replies:
-                    msg_text = (msg.get("text") or "").strip()
-                    if not msg_text:
-                        continue
-                    translated_msg = translate_slack_message(msg_text)
-                    if not translated_msg:
-                        continue
-                    if msg.get("bot_id"):
-                        lines.append(f"Agent: {translated_msg}")
-                    else:
-                        lines.append(f"User: {translated_msg}")
-
-                if lines:
-                    block = f"==== REFERENCED CONTEXT : {ref.url} ====\n"
-                    block += "\n\n".join(lines)
-                    block += "\n==== END OF REFERENCED CONTEXT ===="
-                    blocks.append(block)
-            except Exception as exc:
-                self._logger(f"Failed to resolve referenced URL {ref.url}: {exc}")
-
-        return "\n\n".join(blocks), None
-
-    @staticmethod
-    def _extract_voice_transcription(event: dict[str, Any]) -> str:
-        files = event.get("files")
-        if not isinstance(files, list):
-            return ""
-
-        for file_entry in files:
-            if not isinstance(file_entry, dict):
-                continue
-            transcription = file_entry.get("transcription")
-            if isinstance(transcription, str) and transcription.strip():
-                return transcription.strip()
-            if isinstance(transcription, dict):
-                text = transcription.get("text")
-                if isinstance(text, str) and text.strip():
-                    return text.strip()
-
-            for key in ("transcription_text", "transcript", "preview"):
-                candidate = file_entry.get(key)
-                if isinstance(candidate, str) and candidate.strip():
-                    return candidate.strip()
-
-        return ""
-
-    @classmethod
-    def _extract_prompt_text(cls, event: dict[str, Any]) -> str:
-        transcription = cls._extract_voice_transcription(event)
-        if transcription:
-            return transcription
-        return str(event.get("text", ""))
-
-    def _run_shell_command(
-        self, command: str, workspace_path: str, channel_id: str, thread_ts: str
-    ) -> None:
-        try:
-            result = subprocess.run(
-                command,
-                shell=True,
-                cwd=workspace_path,
-                capture_output=True,
-                text=True,
-                timeout=SHELL_COMMAND_TIMEOUT_SECONDS,
+    def handle_message_event(self, body: dict) -> None:
+        event = body.get("event")
+        rule = self.policy
+        if not isinstance(event, dict) or body.get("type") != "event_callback":
+            return
+        if (
+            body.get("team_id") != rule.team
+            or body.get("api_app_id") != rule.app
+            or body.get("context_team_id", rule.team) != rule.team
+            or body.get("is_ext_shared_channel")
+            or event.get("type") != "message"
+            or event.get("user") != rule.owner
+            or event.get("user") == self.bot_user
+            or event.get("channel_type") not in ("channel", "group")
+            or any(
+                event.get(k, rule.team) != rule.team
+                for k in ("team", "team_id", "user_team", "source_team")
             )
-            output = result.stdout
-            if result.stderr:
-                if output:
-                    output += "\n"
-                output += result.stderr
-            if not output.strip():
-                output = "(no output)"
-            if len(output) > SHELL_OUTPUT_MAX_CHARS:
-                output = output[:SHELL_OUTPUT_MAX_CHARS] + "\n... (truncated)"
-            response = f"```\n$ {command}\n{output}\n```"
-            if result.returncode != 0:
-                response += f"\nexit code: {result.returncode}"
-        except subprocess.TimeoutExpired:
-            response = (
-                f"Command timed out after {SHELL_COMMAND_TIMEOUT_SECONDS}s:\n"
-                f"```\n$ {command}\n```"
-            )
-        except Exception as exc:
-            response = f"Failed to run command: {exc}"
-        self._slack.post_message(channel_id, response, thread_ts=thread_ts)
-
-    def _run_screenshot_command(
-        self, workspace_path: str, channel_id: str, thread_ts: str, message_ts: str
-    ) -> None:
-        screenshot_path = _screenshot_path_for_workspace(workspace_path, self._screenshot_dir)
-        project_name = Path(workspace_path).name or "workspace"
-        self._slack.add_reaction(channel_id, message_ts, "eyes")
-        self._slack.add_reaction(channel_id, message_ts, "hourglass_flowing_sand")
-        try:
-            self._screenshot_capture(screenshot_path)
-            self._slack.upload_file(
-                channel_id=channel_id,
-                file_path=screenshot_path,
-                title=f"Screenshot: {project_name}",
-                thread_ts=thread_ts,
-                initial_comment=f"Screenshot captured for `{project_name}`.",
-            )
-            self._slack.add_reaction(channel_id, message_ts, "white_check_mark")
-        except subprocess.TimeoutExpired:
-            self._slack.add_reaction(channel_id, message_ts, "x")
-            self._slack.post_message(
-                channel_id,
-                f"Screenshot timed out after {SCREENSHOT_COMMAND_TIMEOUT_SECONDS}s.",
-                thread_ts=thread_ts,
-            )
-        except SlackApiError as exc:
-            self._slack.add_reaction(channel_id, message_ts, "x")
-            error_code = str(exc.response.get("error", ""))
-            if error_code == "missing_scope":
-                message = "Screenshot captured, but Slack upload failed: missing `files:write` scope."
-            else:
-                message = f"Screenshot captured, but Slack upload failed: {error_code or exc}"
-            self._slack.post_message(channel_id, message, thread_ts=thread_ts)
-        except Exception as exc:
-            self._slack.add_reaction(channel_id, message_ts, "x")
-            self._slack.post_message(
-                channel_id,
-                f"Failed to capture screenshot: {exc}",
-                thread_ts=thread_ts,
-            )
-        finally:
-            self._slack.remove_reaction(channel_id, message_ts, "eyes")
-            self._slack.remove_reaction(channel_id, message_ts, "hourglass_flowing_sand")
-
-    def handle_message_event(self, event: dict[str, Any]) -> None:
-        if event.get("bot_id") or event.get("subtype") == "bot_message":
-            return
-        channel_id = str(event.get("channel", ""))
-        text = self._extract_prompt_text(event)
-        ts = str(event.get("ts", ""))
-        if not channel_id or not text or not ts:
-            return
-        thread_ts = str(event.get("thread_ts") or ts)
-        project = self._db.get_project_by_channel_id(channel_id)
-        if project is None:
-            return
-        workspace_path = str(project["workspace_path"])
-        translated = translate_slack_message(text)
-        if not translated:
-            return
-
-        if is_shell_command(translated):
-            shell_cmd = extract_shell_command(translated)
-            if shell_cmd:
-                self._run_shell_command(shell_cmd, workspace_path, channel_id, thread_ts)
-            return
-
-        if is_help_command(translated):
-            current_model = self._db.get_default_model()
-            self._slack.post_message(channel_id, bridge_help_text(current_model), thread_ts=thread_ts)
-            return
-
-        if is_ping_command(translated):
-            uptime = _format_uptime(time.time() - self._started_at)
-            active_count = len(self._db.list_running_sessions())
-            queued = self._sessions.queue_depth()
-            current_model = self._db.get_default_model()
-            lines = [
-                "Pong! Bridge is alive.",
-                f"Uptime: {uptime}",
-                f"Active sessions: {active_count}",
-                f"Queued messages: {queued}",
-                f"Default model: `{current_model}`",
-            ]
-            self._slack.post_message(channel_id, "\n".join(lines), thread_ts=thread_ts)
-            return
-
-        if is_screenshot_command(translated):
-            self._run_screenshot_command(workspace_path, channel_id, thread_ts, ts)
-            return
-
-        if is_branch_command(translated):
-            self._run_git_branch(workspace_path, channel_id, thread_ts)
-            return
-
-        if is_status_command(translated):
-            self._run_shell_command("git status", workspace_path, channel_id, thread_ts)
-            return
-
-        if is_diff_command(translated):
-            self._run_git_diff(workspace_path, channel_id, thread_ts)
-            return
-
-        is_checkout, checkout_branch = parse_checkout_command(translated)
-        if is_checkout:
-            self._run_checkout(checkout_branch, workspace_path, channel_id, thread_ts)
-            return
-
-        is_stash, stash_index = parse_stash_command(translated)
-        if is_stash:
-            self._run_stash(stash_index, workspace_path, channel_id, thread_ts)
-            return
-
-        if is_pull_command(translated):
-            self._run_pull(workspace_path, channel_id, thread_ts)
-            return
-
-        if is_ls_command(translated):
-            self._run_shell_command("ls -la", workspace_path, channel_id, thread_ts)
-            return
-
-        if is_dir_command(translated):
-            self._slack.post_message(channel_id, f"`{workspace_path}`", thread_ts=thread_ts)
-            return
-
-        if is_log_command(translated):
-            self._run_shell_command("git log --oneline -15 --no-color", workspace_path, channel_id, thread_ts)
-            return
-
-        if is_last_command(translated):
-            self._run_shell_command("git log -1 --stat --no-color", workspace_path, channel_id, thread_ts)
-            return
-
-        if is_whoami_command(translated):
-            self._run_whoami(workspace_path, channel_id, thread_ts)
-            return
-
-        is_blame, blame_file = parse_blame_command(translated)
-        if is_blame:
-            self._run_blame(blame_file, workspace_path, channel_id, thread_ts)
-            return
-
-        if is_conflicts_command(translated):
-            self._run_conflicts(workspace_path, channel_id, thread_ts)
-            return
-
-        is_model, model_value = parse_model_command(translated)
-        if is_model:
-            project_override = (
-                str(project["default_model_override"]) if project.get("default_model_override") else None
-            )
-            if model_value is None:
-                current_model = self._db.get_default_model()
-                self._slack.post_message(
-                    channel_id,
-                    model_help_text(current_model, self._get_model_options(), project_override),
-                    thread_ts=thread_ts,
+            or any(
+                k in event
+                for k in (
+                    "subtype",
+                    "bot_id",
+                    "bot_profile",
+                    "app_id",
+                    "edited",
+                    "files",
+                    "attachments",
+                    "hidden",
+                    "message",
+                    "metadata",
                 )
-                return
-            try:
-                resolved = validate_or_normalize_model(model_value)
-            except ValueError as exc:
-                self._slack.post_message(channel_id, f"Invalid model command: {exc}", thread_ts=thread_ts)
-                return
-            self._db.set_default_model(resolved)
-            response = f"Default model updated to `{resolved}`."
-            if project_override:
-                response += (
-                    f"\nNote: this project has override `{project_override}` which takes precedence. "
-                    "Use `model-override clear` to remove it, or `model-override <name>` to change it."
-                )
-            self._slack.post_message(channel_id, response, thread_ts=thread_ts)
+            )
+        ):
             return
-
-        is_model_override, override_value = parse_model_override_command(translated)
-        if is_model_override:
-            if override_value is None:
-                current_override = (
-                    str(project["default_model_override"]) if project.get("default_model_override") else None
-                )
-                if current_override:
-                    self._slack.post_message(
-                        channel_id,
-                        f"Project model override: `{current_override}`\n"
-                        "Use `model-override <name>` to change or `model-override clear` to remove.",
-                        thread_ts=thread_ts,
-                    )
-                else:
-                    self._slack.post_message(
-                        channel_id,
-                        "No project model override set. Using global default.\n"
-                        "Use `model-override <name>` to set one.",
-                        thread_ts=thread_ts,
-                    )
-                return
-            if override_value.lower() == "clear":
-                self._db.set_project_model_override(workspace_path, None)
-                self._slack.post_message(
-                    channel_id,
-                    "Project model override cleared. Using global default.",
-                    thread_ts=thread_ts,
-                )
-                return
-            try:
-                resolved = validate_or_normalize_model(override_value)
-            except ValueError as exc:
-                self._slack.post_message(
-                    channel_id, f"Invalid model-override value: {exc}", thread_ts=thread_ts
-                )
-                return
-            self._db.set_project_model_override(workspace_path, resolved)
-            self._slack.post_message(
-                channel_id,
-                f"Project model override set to `{resolved}`.",
-                thread_ts=thread_ts,
-            )
+        auth = body.get("authorizations")
+        if (
+            not isinstance(auth, list)
+            or len(auth) != 1
+            or not isinstance(auth[0], dict)
+            or auth[0].get("team_id") != rule.team
+            or auth[0].get("is_bot") is not True
+            or auth[0].get("user_id") != self.bot_user
+        ):
             return
-
-        active = self._sessions.get_active_for_workspace(workspace_path)
-        if is_stop_command(translated):
-            if active is None:
-                if self._sessions.stop_workspace_session(workspace_path):
-                    self._slack.post_message(channel_id, STOPPED_MESSAGE, thread_ts=thread_ts)
-                else:
-                    self._slack.post_message(channel_id, "No active agent session to stop.", thread_ts=thread_ts)
-                return
-            if active.thread_ts != thread_ts:
-                return
-            if self._sessions.kill_active_for_workspace(workspace_path, request_thread_ts=thread_ts):
-                self._slack.post_message(channel_id, STOPPED_MESSAGE, thread_ts=thread_ts)
+        channel, ts, raw = event.get("channel"), event.get("ts"), event.get("text")
+        thread, eid, at = event.get("thread_ts", ts), body.get("event_id"), body.get("event_time")
+        if not all(isinstance(v, str) and v for v in (channel, ts, thread, raw, eid)):
             return
-
-        self._slack.add_reaction(channel_id, ts, "eyes")
-        self._logger(f"Routing message for workspace={workspace_path} thread={thread_ts}")
-        enriched_prompt = build_slash_command_prompt(translated, workspace_path)
-        referenced_context, ref_error = self._resolve_slack_url_references(translated)
-        if ref_error:
-            self._slack.post_message(channel_id, ref_error, thread_ts=thread_ts)
-            self._slack.remove_reaction(channel_id, ts, "eyes")
+        now = time.time()
+        if (
+            not re.fullmatch(r"Ev[A-Za-z0-9]{1,64}", eid)
+            or not all(re.fullmatch(r"[0-9]{10}\.[0-9]{6}", t) for t in (ts, thread))
+            or thread > ts
+            or type(at) is not int
+            or not -30 <= now - at <= 300
+            or not -30 <= now - float(ts) <= 300
+            or len(raw) > 40000
+            or "\0" in raw
+        ):
             return
-        if referenced_context:
-            enriched_prompt = referenced_context + "\n\n" + enriched_prompt
-        thread_context = self._build_thread_context(channel_id, thread_ts, ts, translated)
-        self._sessions.handle_message(
-            workspace_path=workspace_path,
-            channel_id=channel_id,
-            thread_ts=thread_ts,
-            message_ts=ts,
-            prompt=enriched_prompt,
-            model_override=(
-                str(project["default_model_override"]) if project.get("default_model_override") else None
-            ),
-            thread_context=thread_context,
-        )
-
-    def _run_git_branch(
-        self, workspace_path: str, channel_id: str, thread_ts: str
-    ) -> None:
-        try:
-            result = subprocess.run(
-                ["git", "branch", "-v", "--no-color"],
-                cwd=workspace_path,
-                capture_output=True,
-                text=True,
-                timeout=SHELL_COMMAND_TIMEOUT_SECONDS,
-            )
-            output = result.stdout.strip()
-            if result.returncode != 0:
-                error = result.stderr.strip() or "(unknown error)"
-                self._slack.post_message(
-                    channel_id, f"git branch failed:\n```\n{error}\n```", thread_ts=thread_ts
-                )
-                return
-            if not output:
-                self._slack.post_message(
-                    channel_id, "No branches found (is this a git repository?)", thread_ts=thread_ts
-                )
-                return
-            repo_name = Path(workspace_path).name
-            branch_lines = output.splitlines()
-            header = f"+-- {repo_name} --+"
-            border_len = len(header) - 2
-            footer = "+" + "-" * border_len + "+"
-            formatted: list[str] = [header]
-            for line in branch_lines:
-                marker = ">>>" if line.startswith("*") else "   "
-                formatted.append(f"  {marker} {line.strip()}")
-            formatted.append(footer)
-            response = "```\n" + "\n".join(formatted) + "\n```"
-        except subprocess.TimeoutExpired:
-            response = f"git branch timed out after {SHELL_COMMAND_TIMEOUT_SECONDS}s."
-        except Exception as exc:
-            response = f"Failed to run git branch: {exc}"
-        self._slack.post_message(channel_id, response, thread_ts=thread_ts)
-
-    def _run_git_diff(
-        self, workspace_path: str, channel_id: str, thread_ts: str
-    ) -> None:
-        try:
-            result = subprocess.run(
-                ["git", "diff", "--stat", "--no-color"],
-                cwd=workspace_path,
-                capture_output=True,
-                text=True,
-                timeout=SHELL_COMMAND_TIMEOUT_SECONDS,
-            )
-            staged_result = subprocess.run(
-                ["git", "diff", "--cached", "--stat", "--no-color"],
-                cwd=workspace_path,
-                capture_output=True,
-                text=True,
-                timeout=SHELL_COMMAND_TIMEOUT_SECONDS,
-            )
-            if result.returncode != 0:
-                error = result.stderr.strip() or "(unknown error)"
-                self._slack.post_message(
-                    channel_id, f"git diff failed:\n```\n{error}\n```", thread_ts=thread_ts
-                )
-                return
-
-            unstaged = result.stdout.strip()
-            staged = staged_result.stdout.strip()
-
-            if not unstaged and not staged:
-                self._slack.post_message(
-                    channel_id, "No changes detected.", thread_ts=thread_ts
-                )
-                return
-
-            sections: list[str] = []
-            if staged:
-                sections.append(f"*Staged changes:*\n```\n{staged}\n```")
-            if unstaged:
-                sections.append(f"*Unstaged changes:*\n```\n{unstaged}\n```")
-
-            response = "\n\n".join(sections)
-            if len(response) > SHELL_OUTPUT_MAX_CHARS:
-                response = response[:SHELL_OUTPUT_MAX_CHARS] + "\n... (truncated)"
-        except subprocess.TimeoutExpired:
-            response = f"git diff timed out after {SHELL_COMMAND_TIMEOUT_SECONDS}s."
-        except Exception as exc:
-            response = f"Failed to run git diff: {exc}"
-        self._slack.post_message(channel_id, response, thread_ts=thread_ts)
-
-    def _run_checkout(
-        self, branch_name: str | None, workspace_path: str, channel_id: str, thread_ts: str
-    ) -> None:
-        if not branch_name:
-            self._slack.post_message(
-                channel_id, "Usage: `checkout <branch-name>`", thread_ts=thread_ts
-            )
+        project = rule.projects.get(channel)
+        draft_request = rule.shell_channel is not None and raw.lstrip().startswith("!")
+        if draft_request and channel != rule.shell_channel:
             return
-        try:
-            result = subprocess.run(
-                ["git", "checkout", branch_name],
-                cwd=workspace_path,
-                capture_output=True,
-                text=True,
-                timeout=SHELL_COMMAND_TIMEOUT_SECONDS,
-            )
-            if result.returncode == 0:
-                output = (result.stdout.strip() or result.stderr.strip() or
-                          f"Switched to branch `{branch_name}`.")
-                self._slack.post_message(channel_id, output, thread_ts=thread_ts)
+        if not project and channel != rule.general and not draft_request:
+            return
+        text = _original_command(event) if draft_request else translate_slack_message(raw)
+        if not text:
+            return
+        with self._lock:
+            if rule is not self.policy:
                 return
-            result = subprocess.run(
-                ["git", "checkout", "-b", branch_name],
-                cwd=workspace_path,
-                capture_output=True,
-                text=True,
-                timeout=SHELL_COMMAND_TIMEOUT_SECONDS,
-            )
-            if result.returncode == 0:
-                output = (result.stdout.strip() or result.stderr.strip() or
-                          f"Created and switched to branch `{branch_name}`.")
-                self._slack.post_message(channel_id, output, thread_ts=thread_ts)
-            else:
-                error = result.stderr.strip() or "(unknown error)"
-                self._slack.post_message(
-                    channel_id, f"checkout failed:\n```\n{error}\n```", thread_ts=thread_ts
-                )
-        except subprocess.TimeoutExpired:
-            self._slack.post_message(
-                channel_id,
-                f"checkout timed out after {SHELL_COMMAND_TIMEOUT_SECONDS}s.",
-                thread_ts=thread_ts,
-            )
-        except Exception as exc:
-            self._slack.post_message(
-                channel_id, f"Failed to run checkout: {exc}", thread_ts=thread_ts
-            )
-
-    def _run_stash(
-        self, index: str | None, workspace_path: str, channel_id: str, thread_ts: str
-    ) -> None:
-        try:
-            if index is None:
-                result = subprocess.run(
-                    ["git", "stash", "list"],
-                    cwd=workspace_path,
-                    capture_output=True,
-                    text=True,
-                    timeout=SHELL_COMMAND_TIMEOUT_SECONDS,
-                )
-                output = result.stdout.strip()
-                if not output:
-                    self._slack.post_message(
-                        channel_id, "Stash is empty.", thread_ts=thread_ts
-                    )
+            scope = project.scope if project else f"general:{rule.team}:{rule.owner}:{channel}"
+            if draft_request:
+                if not self._dashboard or not self._slack.local_channel(channel, rule.team, private=True):
                     return
-                lines = output.splitlines()[:15]
-                self._slack.post_message(
-                    channel_id, "```\n" + "\n".join(lines) + "\n```", thread_ts=thread_ts
-                )
-            else:
-                ref = f"stash@{{{index}}}"
-                result = subprocess.run(
-                    ["git", "stash", "apply", ref],
-                    cwd=workspace_path,
-                    capture_output=True,
-                    text=True,
-                    timeout=SHELL_COMMAND_TIMEOUT_SECONDS,
-                )
-                if result.returncode == 0:
-                    output = result.stdout.strip() or f"Applied {ref}."
-                    self._slack.post_message(channel_id, output, thread_ts=thread_ts)
+                directory = self._draft_directory(channel)
+                if not directory:
+                    return
+                disposition = self._db.accept_event(rule.team, eid, channel, thread, ts, scope, str(directory))
+                if disposition != "accepted":
+                    return
+                if self.pending_command():
+                    notice = "A draft is pending on the Mac. This request was discarded."
                 else:
-                    error = result.stderr.strip() or "(unknown error)"
-                    self._slack.post_message(
-                        channel_id,
-                        f"stash apply failed:\n```\n{error}\n```",
-                        thread_ts=thread_ts,
-                    )
-        except subprocess.TimeoutExpired:
-            self._slack.post_message(
-                channel_id,
-                f"stash timed out after {SHELL_COMMAND_TIMEOUT_SECONDS}s.",
-                thread_ts=thread_ts,
+                    self._draft = CommandDraft(text, directory, channel, time.monotonic() + 120)
+                    notice = "Review on the Mac with b within two minutes. Nothing has run."
+                    self._logger("Command pending · press b to review on this Mac.")
+                self._slack.post_message(channel, notice, thread_ts=thread)
+                return
+            mapping = self._db.get_project_by_channel_id(channel)
+            if not mapping or (project and not project.mapped(mapping)):
+                return
+            disposition = self._db.accept_event(
+                rule.team, eid, channel, thread, ts, scope, mapping["workspace_path"]
             )
-        except Exception as exc:
-            self._slack.post_message(
-                channel_id, f"Failed to run stash: {exc}", thread_ts=thread_ts
-            )
-
-    def _run_pull(
-        self, workspace_path: str, channel_id: str, thread_ts: str
-    ) -> None:
-        try:
-            branch_result = subprocess.run(
-                ["git", "rev-parse", "--abbrev-ref", "HEAD"],
-                cwd=workspace_path,
-                capture_output=True,
-                text=True,
-                timeout=SHELL_COMMAND_TIMEOUT_SECONDS,
-            )
-            current_branch = branch_result.stdout.strip()
-            if not current_branch or branch_result.returncode != 0:
+            if disposition == "ignore" or not self._slack.local_channel(channel, rule.team):
+                return
+            if disposition != "accepted":
+                reason = (
+                    "The earlier thread has no verified account binding."
+                    if disposition == "legacy"
+                    else "A project or profile authorization changed."
+                )
                 self._slack.post_message(
-                    channel_id, "Could not determine current branch.", thread_ts=thread_ts
+                    channel, reason + " Start a new thread and check cli.", thread_ts=thread
                 )
                 return
-            self._run_shell_command(
-                f"git pull origin {current_branch}", workspace_path, channel_id, thread_ts
-            )
-        except subprocess.TimeoutExpired:
-            self._slack.post_message(
-                channel_id,
-                f"pull timed out after {SHELL_COMMAND_TIMEOUT_SECONDS}s.",
-                thread_ts=thread_ts,
-            )
-        except Exception as exc:
-            self._slack.post_message(
-                channel_id, f"Failed to run pull: {exc}", thread_ts=thread_ts
-            )
+            self._dispatch(project, mapping, channel, thread, ts, text)
 
-    def _run_whoami(
-        self, workspace_path: str, channel_id: str, thread_ts: str
+    def _dispatch(
+        self, project: Project | None, mapping: dict, channel: str, thread: str, ts: str, text: str
     ) -> None:
-        try:
-            name_result = subprocess.run(
-                ["git", "config", "user.name"],
-                cwd=workspace_path,
-                capture_output=True,
-                text=True,
-                timeout=SHELL_COMMAND_TIMEOUT_SECONDS,
-            )
-            email_result = subprocess.run(
-                ["git", "config", "user.email"],
-                cwd=workspace_path,
-                capture_output=True,
-                text=True,
-                timeout=SHELL_COMMAND_TIMEOUT_SECONDS,
-            )
-            name = name_result.stdout.strip() or "(not set)"
-            email = email_result.stdout.strip() or "(not set)"
-            self._slack.post_message(
-                channel_id, f"{name} <{email}>", thread_ts=thread_ts
-            )
-        except Exception as exc:
-            self._slack.post_message(
-                channel_id, f"Failed to get git identity: {exc}", thread_ts=thread_ts
-            )
+        def reply(value: str) -> None:
+            # Local account probes can take time. Recheck the audience before replying.
+            if self._slack.local_channel(channel, self.policy.team):
+                self._slack.post_message(channel, value, thread_ts=thread)
 
-    def _run_blame(
-        self, file_path: str | None, workspace_path: str, channel_id: str, thread_ts: str
-    ) -> None:
-        if not file_path:
-            self._slack.post_message(
-                channel_id, "Usage: `blame <file-path>`", thread_ts=thread_ts
+        words = text.split()
+        command = words[0].removeprefix("/").lower()
+        value = words[1] if len(words) == 2 else None
+        if text.lower() in {"ping", "!ping"}:
+            uptime = _format_uptime(time.monotonic() - self._started_at)
+            reply(
+                f"Pong! Bridge is alive.\nUptime: {uptime}\n"
+                f"Active sessions: {len(self._db.list_running_sessions())}\n"
+                f"Queued messages: {self._sessions.queue_depth()}"
             )
             return
-        self._run_shell_command(
-            f"git blame --no-color {file_path}", workspace_path, channel_id, thread_ts
-        )
-
-    def _run_conflicts(
-        self, workspace_path: str, channel_id: str, thread_ts: str
-    ) -> None:
-        try:
-            result = subprocess.run(
-                ["git", "diff", "--name-only", "--diff-filter=U"],
-                cwd=workspace_path,
-                capture_output=True,
-                text=True,
-                timeout=SHELL_COMMAND_TIMEOUT_SECONDS,
+        if text.lower() == "!pwd":
+            reply(mapping["workspace_path"])
+            return
+        if project is None:
+            reply("Configure a personal Grok Build, Codex or legacy Cursor profile for general locally.")
+            return
+        if text.startswith("!") or command in LOCAL_ONLY:
+            reply("This host action requires local review on the Mac.")
+            return
+        if is_stop_command(text):
+            stopped = self._sessions.kill_active_for_workspace(
+                str(project.root), request_thread_ts=thread
             )
-            output = result.stdout.strip()
-            if not output:
-                self._slack.post_message(
-                    channel_id, "No merge conflicts detected.", thread_ts=thread_ts
+            reply(STOPPED_MESSAGE if stopped else "No active agent session in this thread.")
+            return
+        cli = self._db.thread_cli(project.scope, thread, project.default)
+        profile = project.profiles.get(cli)
+        if not profile:
+            reply("This profile is no longer available. Start a fresh thread and check cli.")
+            return
+        if command in {"cli", "model", "model-override"} and len(words) > 2:
+            reply("Expected a single name. See help.")
+            return
+        if command == "cli":
+            if not value:
+                reply(
+                    f"Current CLI: {cli}. Project default: {project.default}. "
+                    f"Approved here: {', '.join(n + ' (' + p.label + ')' for n, p in project.profiles.items())}. "
+                    "Use cli NAME or cli clear in this thread. Switching shares confirmed turns."
                 )
                 return
-            self._slack.post_message(
-                channel_id,
-                f"*Files with conflicts:*\n```\n{output}\n```",
-                thread_ts=thread_ts,
-            )
-        except Exception as exc:
-            self._slack.post_message(
-                channel_id, f"Failed to check conflicts: {exc}", thread_ts=thread_ts
-            )
+            target = project.default if value.lower() == "clear" else value.lower()
+            if target not in project.profiles:
+                reply("CLI unavailable for this project. No transfer made.")
+                return
+            try:
+                ready(Route(project, project.profiles[target]))
+            except Unavailable as exc:
+                reply(str(exc))
+                return
+            override = None if value.lower() == "clear" else target
+            self._db.bind_profile(project.scope, thread, target, project.profiles[target].fingerprint)
+            self._db.set_thread_cli(project.scope, thread, override)
+            reply(f"Thread CLI set to {target}. Next message includes missing confirmed turns.")
+            return
 
-    def safe_post(self, channel_id: str, text: str, thread_ts: str | None = None) -> None:
-        try:
-            self._slack.post_message(channel_id, text, thread_ts=thread_ts)
-        except SlackApiError as exc:
-            self._logger(f"Slack post failed: {exc}")
+        cursor = profile.legacy_models
+        key = Route(project, profile).model_key
+        default = self._db.get_setting(key) or profile.model
+        if cursor and profile.model == "auto":
+            default = self._db.get_default_model()
+        override = (
+            mapping.get("default_model_override") if cursor else self._db.get_setting(key + ":override")
+        )
+        if command == "help":
+            reply(bridge_help_text(override or default))
+            return
+        if command in {"model", "model-override"}:
+            if not value:
+                if command == "model":
+                    options = list(profile.models)
+                    if cursor:
+                        options.extend(self._db.get_model_options_cache() or SUPPORTED_MODELS)
+                    reply(f"{cli}\n" + model_help_text(default, list(dict.fromkeys(options)), override))
+                else:
+                    reply(
+                        f"Project model override: {override}"
+                        if override
+                        else "No project model override set."
+                    )
+                return
+            clear = command == "model-override" and value.lower() == "clear"
+            if not clear and (
+                not MODEL.fullmatch(value)
+                or SECRET.search(value)
+                or (not cursor and value not in profile.models)
+            ):
+                reply("Invalid or unapproved model. Use model to list choices.")
+                return
+            if command == "model":
+                if cursor and profile.model == "auto":
+                    self._db.set_default_model(value)
+                else:
+                    self._db.set_setting(key, value)
+                reply(
+                    f"Default model updated to {value} for {cli}."
+                    + (f" Project override {override} takes precedence." if override else "")
+                )
+            else:
+                if cursor:
+                    self._db.set_project_model_override(str(project.root), None if clear else value)
+                else:
+                    self._db.set_setting(key + ":override", "" if clear else value)
+                reply(
+                    "Project model override cleared."
+                    if clear
+                    else f"Project model override set to {value}."
+                )
+            return
+        if SECRET.search(text):
+            reply("Possible secret withheld. Redact it and send a new message.")
+            return
+        self._db.bind_profile(project.scope, thread, profile.name, profile.fingerprint)
+        self._slack.add_reaction(channel, ts, "eyes")
+        self._sessions.handle_message(
+            workspace_path=str(project.root),
+            channel_id=channel,
+            thread_ts=thread,
+            message_ts=ts,
+            prompt=text,
+            model_override=override or default,
+            route=Route(project, profile),
+        )

@@ -72,6 +72,40 @@ ON sessions(workspace_path, is_active, status);
 """
 
 
+
+BRIDGE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS bridge_events (
+    team TEXT, event_id TEXT, channel TEXT, message_ts TEXT,
+    PRIMARY KEY(team, event_id), UNIQUE(team, channel, message_ts)
+);
+CREATE TABLE IF NOT EXISTS bridge_threads (
+    channel TEXT, thread TEXT, scope TEXT, workspace TEXT, last_ts TEXT, cli TEXT,
+    PRIMARY KEY(channel, thread)
+);
+CREATE TABLE IF NOT EXISTS bridge_participants (
+    scope TEXT, thread TEXT, profile TEXT, fingerprint TEXT, revoked INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(scope, thread, profile)
+);
+CREATE TRIGGER IF NOT EXISTS bridge_forget_participants AFTER DELETE ON bridge_threads
+BEGIN
+    DELETE FROM bridge_participants WHERE scope=old.scope AND thread=old.thread;
+END;
+CREATE TABLE IF NOT EXISTS bridge_history (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT, thread TEXT, prompt TEXT, answer TEXT
+);
+CREATE INDEX IF NOT EXISTS bridge_by_thread ON bridge_history(scope, thread, seq);
+CREATE TABLE IF NOT EXISTS bridge_native (
+    scope TEXT, thread TEXT, profile TEXT, native_id TEXT, through_seq INTEGER,
+    PRIMARY KEY(scope, thread, profile), UNIQUE(profile, native_id)
+);
+CREATE TRIGGER IF NOT EXISTS bridge_forget AFTER DELETE ON bridge_threads
+BEGIN
+    DELETE FROM bridge_history WHERE scope=old.scope AND thread=old.thread;
+    DELETE FROM bridge_native WHERE scope=old.scope AND thread=old.thread;
+END;
+"""
+
+
 class Database:
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
@@ -94,6 +128,7 @@ class Database:
                         TRANSCRIPT_SYNC_SCHEMA,
                         HOOK_CONVERSATIONS_SCHEMA,
                         SETTINGS_SCHEMA,
+                        BRIDGE_SCHEMA,
                         LAST_ACTIVE_INDEX_SCHEMA,
                     ]
                 )
@@ -109,6 +144,110 @@ class Database:
                 """
             )
             self._connection.commit()
+
+
+    def reconcile_profiles(self, authorized: dict[str, dict[str, str]]) -> None:
+        """Quarantine only threads that used a revoked identity, even after re-adding its name."""
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            rows = self._fetchall(
+                "SELECT DISTINCT scope,profile,fingerprint FROM bridge_participants WHERE revoked=0")
+            for row in rows:
+                if authorized.get(row["scope"], {}).get(row["profile"]) != row["fingerprint"]:
+                    self._connection.execute(
+                        """UPDATE bridge_participants SET revoked=1
+                           WHERE scope=? AND profile=? AND fingerprint=?""",
+                        (row["scope"], row["profile"], row["fingerprint"]))
+
+    def bind_profile(self, scope: str, thread: str, profile: str, fingerprint: str) -> None:
+        with self._lock, self._connection:
+            self._connection.execute(
+                """INSERT OR IGNORE INTO bridge_participants(scope,thread,profile,fingerprint)
+                   VALUES(?,?,?,?)""", (scope,thread,profile,fingerprint))
+            if not self._fetchone(
+                """SELECT 1 FROM bridge_participants WHERE scope=? AND thread=? AND profile=?
+                   AND fingerprint=? AND revoked=0""", (scope,thread,profile,fingerprint)):
+                raise ValueError("Profile authorization changed")
+
+    def accept_event(self, team: str, event_id: str, channel: str, thread: str,
+                     ts: str, scope: str, workspace: str) -> str:
+        """Record rejected legacy/changed-thread notices once, suppress duplicate delivery."""
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            admitted = self._connection.execute(
+                "INSERT OR IGNORE INTO bridge_events VALUES(?,?,?,?)", (team, event_id, channel, ts)
+            )
+            if not admitted.rowcount:
+                return "ignore"
+            row = self._fetchone("SELECT * FROM bridge_threads WHERE channel=? AND thread=?",
+                                 (channel, thread))
+            if row and row["last_ts"] >= ts:
+                return "ignore"
+            if row and (row["scope"] != scope or self._fetchone(
+                "SELECT 1 FROM bridge_participants WHERE scope=? AND thread=? AND revoked=1",
+                (scope,thread)
+            )):
+                return "revoked"
+            if not row and (thread != ts or self._fetchone(
+                "SELECT id FROM sessions WHERE channel_id=? AND thread_ts=?", (channel, thread)
+            )):
+                return "legacy"
+            self._connection.execute(
+                """INSERT INTO bridge_threads(channel,thread,scope,workspace,last_ts)
+                   VALUES(?,?,?,?,?) ON CONFLICT(channel,thread) DO UPDATE SET last_ts=excluded.last_ts""",
+                (channel, thread, scope, workspace, ts),
+            )
+            return "accepted"
+
+    def thread_cli(self, scope: str, thread: str, default: str) -> str:
+        with self._lock:
+            row = self._fetchone("SELECT cli FROM bridge_threads WHERE scope=? AND thread=?",
+                                 (scope, thread))
+            if not row:
+                raise ValueError("Unbound Slack thread")
+            return row["cli"] or default
+
+    def set_thread_cli(self, scope: str, thread: str, cli: str | None) -> None:
+        with self._lock, self._connection:
+            self._connection.execute("UPDATE bridge_threads SET cli=? WHERE scope=? AND thread=?",
+                                     (cli, scope, thread))
+
+    def begin_turn(self, scope: str, thread: str, profile: str) -> tuple[str, list[dict]]:
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            key = (scope, thread, profile)
+            row = self._fetchone(
+                "SELECT * FROM bridge_native WHERE scope=? AND thread=? AND profile=?", key)
+            history = self._fetchall(
+                """SELECT prompt,answer FROM bridge_history WHERE scope=? AND thread=?
+                   AND seq>? ORDER BY seq""", (scope, thread, row["through_seq"] if row else 0))
+            return (row["native_id"] if row else "", history)
+
+    def checkout_native(self, scope: str, thread: str, profile: str, native: str) -> None:
+        # Only invalidate on spawn, immediately before stdin. A failed account check
+        # cannot advance the chat. An interrupted turn recovers from confirmed history.
+        with self._lock, self._connection:
+            deleted = self._connection.execute(
+                "DELETE FROM bridge_native WHERE scope=? AND thread=? AND profile=? AND native_id=?",
+                (scope, thread, profile, native))
+            if native and deleted.rowcount != 1:
+                raise ValueError("Native session changed during launch")
+
+    def finish_turn(self, scope: str, thread: str, profile: str, native_id: str,
+                    prompt: str, answer: str, session_id: int, is_cursor: bool) -> None:
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            if not self._fetchone("SELECT 1 FROM bridge_threads WHERE scope=? AND thread=?",
+                                  (scope, thread)):
+                raise ValueError("Thread cleared")
+            turn = self._connection.execute(
+                "INSERT INTO bridge_history(scope,thread,prompt,answer) VALUES(?,?,?,?)",
+                (scope, thread, prompt, answer))
+            self._connection.execute("INSERT INTO bridge_native VALUES(?,?,?,?,?)",
+                                     (scope, thread, profile, native_id, turn.lastrowid))
+            if is_cursor:
+                self._connection.execute("UPDATE sessions SET cursor_chat_id=? WHERE id=?",
+                                         (native_id, session_id))
 
     def _ensure_project_model_override_column(self) -> None:
         cursor = self._connection.execute("PRAGMA table_info(projects)")
@@ -207,6 +346,7 @@ class Database:
                 (workspace, channel, channel_id, override, original),
             )
             if original != workspace:
+                self._connection.execute("UPDATE bridge_threads SET workspace=? WHERE workspace=?", (workspace, original))
                 for table in ("sessions", "transcript_sync", "hook_conversations"):
                     self._connection.execute(
                         f"UPDATE {table} SET workspace_path=? WHERE workspace_path=?", (workspace, original)
@@ -228,6 +368,7 @@ class Database:
         with self._lock, self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
             self._require_idle(workspace_path)
+            self._connection.execute("DELETE FROM bridge_threads WHERE workspace=?", (workspace_path,))
             self._connection.execute("DELETE FROM sessions WHERE workspace_path=?", (workspace_path,))
             self._connection.execute("DELETE FROM projects WHERE workspace_path=?", (workspace_path,))
 
@@ -258,9 +399,9 @@ class Database:
                 """
                 SELECT workspace_path, channel_name, channel_id, default_model_override, created_at
                 FROM projects
-                WHERE channel_id=?
+                WHERE channel_id=? AND (SELECT COUNT(*) FROM projects WHERE channel_id=?)=1
                 """,
-                (channel_id,),
+                (channel_id, channel_id),
             )
 
     def get_or_create_session(
@@ -495,10 +636,12 @@ class Database:
     def clear_sessions(self, workspace_path: str | None = None) -> int:
         with self._lock:
             if workspace_path is not None:
+                self._connection.execute("DELETE FROM bridge_threads WHERE workspace=?", (workspace_path,))
                 cursor = self._connection.execute(
                     "DELETE FROM sessions WHERE workspace_path=?", (workspace_path,)
                 )
             else:
+                self._connection.execute("DELETE FROM bridge_threads")
                 cursor = self._connection.execute("DELETE FROM sessions")
             self._connection.commit()
             return cursor.rowcount
@@ -506,6 +649,7 @@ class Database:
     def clear_all(self) -> None:
         with self._lock:
             self._connection.execute("DELETE FROM sessions")
+            self._connection.execute("DELETE FROM bridge_threads")
             self._connection.execute("DELETE FROM transcript_sync")
             self._connection.execute("DELETE FROM hook_conversations")
             self._connection.execute("DELETE FROM projects")

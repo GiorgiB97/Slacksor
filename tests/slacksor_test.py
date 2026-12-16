@@ -95,6 +95,9 @@ def test_runtime_start_listener_and_stop(tmp_path: Path, monkeypatch) -> None:
             self.token = token
             self.presence_calls: list[str] = []
 
+        def auth_test(self):
+            return dict(ok=True, team_id="TUNIT", bot_id="BTEST", user_id="UBOT")
+
         def users_setPresence(self, presence: str) -> None:
             self.presence_calls.append(presence)
 
@@ -119,6 +122,12 @@ def test_runtime_start_listener_and_stop(tmp_path: Path, monkeypatch) -> None:
         def start(self) -> None:
             self.started = True
 
+    from types import SimpleNamespace
+    policy = tmp_path / "policy.json"
+    policy.write_text('{"owner":"UOWNER","team":"TUNIT","app":"AAPP","profiles":{},"projects":{}}')
+    policy.chmod(0o600)
+    monkeypatch.setattr(slacksor, "create_inhibitor", lambda **kw:
+                        SimpleNamespace(activate=lambda: None, deactivate=lambda: None))
     monkeypatch.setattr(slacksor, "WebClient", FakeWebClient)
     monkeypatch.setattr(slacksor, "SlackBoltApp", FakeBoltApp)
     monkeypatch.setattr(slacksor, "SocketModeHandler", FakeSocketHandler)
@@ -132,6 +141,7 @@ def test_runtime_start_listener_and_stop(tmp_path: Path, monkeypatch) -> None:
         polling_interval_seconds=0.01,
         enable_ide_transcript_mirror=False,
         enable_cursor_hooks_sync=False,
+        policy_path=policy,
     )
     runtime = SlacksorRuntime(config=config, logger=logging.getLogger("test"))
     runtime.start_listener()
@@ -142,6 +152,7 @@ def test_runtime_start_listener_and_stop(tmp_path: Path, monkeypatch) -> None:
 
 def test_main_command_routes(monkeypatch, tmp_path: Path) -> None:
     config = AppConfig(
+        policy_path=tmp_path / "policy.json",
         slack_bot_token="xoxb-test",
         slack_app_token="xapp-test",
         db_path=tmp_path / "slacksor.db",
@@ -189,8 +200,10 @@ def test_main_command_routes(monkeypatch, tmp_path: Path) -> None:
         def ensure_cursor_auth(self) -> None:
             self.authenticated = True
 
-        def start_listener(self) -> None:
-            assert self.authenticated
+        def start_listener(self, *, dashboard=False) -> None:
+            assert dashboard
+            self.router = None
+            self.profiles = None
             self.started = True
 
         def set_ui_log_sink(self, sink) -> None:
@@ -248,7 +261,6 @@ def test_main_command_routes(monkeypatch, tmp_path: Path) -> None:
         on_shutdown()
 
     monkeypatch.setattr(slacksor, "load_config", lambda: config)
-    monkeypatch.setattr(slacksor, "ensure_cursor_hook_files", lambda logger, cursor_home=None: None)
     monkeypatch.setattr(slacksor, "SlacksorRuntime", FakeRuntime)
     monkeypatch.setattr(slacksor, "RuntimeController", FakeController)
     monkeypatch.setattr(slacksor, "run_tui_app", fake_run_tui_app)
@@ -376,7 +388,7 @@ def test_offline_demo_skips_user_environment_and_uses_ephemeral_history(monkeypa
             on_shutdown()
 
     monkeypatch.setattr(slacksor, "load_config", forbidden)
-    monkeypatch.setattr(slacksor, "ensure_cursor_hook_files", forbidden)
+    monkeypatch.setattr("cursor_hooks_sync.ensure_cursor_hook_files", forbidden)
     monkeypatch.setattr(slacksor, "SlacksorRuntime", forbidden)
     monkeypatch.setattr(slacksor, "run_tui_app", try_demo)
     monkeypatch.setattr("sys.argv", ["slacksor.py", "demo"])

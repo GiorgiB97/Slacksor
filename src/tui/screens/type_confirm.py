@@ -22,15 +22,17 @@ class TypeConfirmScreen(ModalScreen[bool]):
         self,
         message: str,
         confirm_word: str = "DELETE",
+        title: str = "Clear session history",
         **kwargs,
     ) -> None:
         super().__init__(**kwargs)
         self._message = message
         self._confirm_word = confirm_word
+        self._title = title
 
     def compose(self) -> "ModalScreen.ComposeResult":
         with VerticalScroll(can_focus=False, id="type-confirm-dialog", classes="dialog danger") as dialog:
-            dialog.border_title = "Clear session history"
+            dialog.border_title = self._title
             yield Static(self._message, markup=False, id="type-confirm-message")
             yield Static(
                 f'Type "{self._confirm_word}" to confirm.',

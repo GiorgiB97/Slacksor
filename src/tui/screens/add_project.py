@@ -52,12 +52,13 @@ class AddProjectScreen(ModalScreen[ProjectFormResult | None]):
             yield Input(id="path-input", placeholder="~/Projects/example", value=self._path)
             yield Label("Slack channel")
             yield Input(id="channel-input", placeholder="#example", value=self._channel)
-            yield Label("Project model")
+            yield Label("Personal Cursor override (legacy)")
             yield Select(
                 options=options,
                 allow_blank=False,
                 value=self._model_override or self._NO_OVERRIDE_VALUE,
                 id="model-override-select",
+                disabled=not self._model_options,
             )
             yield Static("Slacksor joins or creates this public channel.", id="form-message", markup=False)
             with Horizontal(classes="buttons"):

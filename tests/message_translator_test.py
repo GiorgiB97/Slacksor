@@ -46,22 +46,22 @@ def test_p_to_ts_short_timestamp_unchanged() -> None:
 
 
 def test_extract_slack_message_url_basic() -> None:
-    text = "Check https://myteam.slack.com/archives/C0AH7FL4YB0/p1772824099371809 please"
+    text = "Check https://myteam.slack.com/archives/CEXAMPLE/p1772824099371809 please"
     refs = extract_slack_message_urls(text)
     assert len(refs) == 1
-    assert refs[0].channel_id == "C0AH7FL4YB0"
+    assert refs[0].channel_id == "CEXAMPLE"
     assert refs[0].message_ts == "1772824099.371809"
     assert refs[0].thread_ts is None
 
 
 def test_extract_slack_message_url_with_thread_ts() -> None:
     text = (
-        "see https://myteam.slack.com/archives/C0AH7FL4YB0/p1772824099371809"
-        "?thread_ts=1772824000.000001&cid=C0AH7FL4YB0"
+        "see https://myteam.slack.com/archives/CEXAMPLE/p1772824099371809"
+        "?thread_ts=1772824000.000001&cid=CEXAMPLE"
     )
     refs = extract_slack_message_urls(text)
     assert len(refs) == 1
-    assert refs[0].channel_id == "C0AH7FL4YB0"
+    assert refs[0].channel_id == "CEXAMPLE"
     assert refs[0].message_ts == "1772824099.371809"
     assert refs[0].thread_ts == "1772824000.000001"
 
@@ -85,7 +85,7 @@ def test_extract_slack_message_url_no_match() -> None:
 
 
 def test_extract_slack_message_url_preserves_full_url() -> None:
-    url = "https://team.slack.com/archives/C0AH7FL4YB0/p1772824099371809?thread_ts=1.2&cid=C0AH7FL4YB0"
+    url = "https://team.slack.com/archives/CEXAMPLE/p1772824099371809?thread_ts=1.2&cid=CEXAMPLE"
     refs = extract_slack_message_urls(f"look at {url} thanks")
     assert len(refs) == 1
     assert refs[0].url == url

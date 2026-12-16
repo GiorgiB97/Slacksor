@@ -11,6 +11,8 @@ from typing import Callable, Protocol
 from config import AppConfig
 from cursor_agent import AgentRunResult, CursorAgentClient
 from db import Database
+from policy import Route
+from providers import Providers, Unavailable
 
 
 STOPPED_MESSAGE = "Agent stopped."
@@ -21,6 +23,8 @@ AGENT_OUTPUT_COMPLETED_MARKER = "=== Agent output completed ==="
 
 
 class SlackPoster(Protocol):
+    def local_channel(self, channel_id: str, team: str) -> bool: ...
+
     def post_message(self, channel_id: str, text: str, thread_ts: str | None = None) -> None: ...
 
     def add_reaction(self, channel_id: str, timestamp: str, emoji: str) -> None: ...
@@ -36,6 +40,7 @@ class ActiveProcess:
     pid: int
     cancelled: bool = False
     launch_id: str = ""
+    routed: bool = False
 
 
 @dataclass
@@ -47,6 +52,7 @@ class QueuedMessage:
     prompt: str
     model_override: str | None
     thread_context: str | None
+    route: Route | None = None
 
 
 class SessionManager:
@@ -60,6 +66,7 @@ class SessionManager:
     ) -> None:
         self._db = db
         self._cursor = cursor_client
+        self.providers = Providers()
         self._slack = slack
         self._config = config
         self._logger = logger
@@ -77,7 +84,7 @@ class SessionManager:
             if pid > 0:
                 try:
                     self._cursor.terminate_process(pid)
-                    self._logger(f"Killed orphaned cursor process pid={pid}")
+                    self._logger("Cleared stale session record")
                 except Exception as exc:
                     self._logger(f"Failed to terminate pid={pid}: {exc}")
             self._db.mark_session_status(session_id, "idle")
@@ -135,7 +142,8 @@ class SessionManager:
             active.cancelled = True
         try:
             if active.pid > 0:
-                self._cursor.terminate_process(active.pid)
+                client = self.providers if active.routed else self._cursor
+                client.terminate_process(active.pid)
             if active.session_id:
                 self._db.mark_session_status(active.session_id, "idle")
         except Exception:
@@ -154,7 +162,8 @@ class SessionManager:
     def _reserve(self, msg: QueuedMessage) -> ActiveProcess:
         # Caller owns the lock. Reserve before create_chat, which can take seconds.
         active = ActiveProcess(
-            msg.workspace_path, 0, msg.thread_ts, -1, launch_id=f"L{next(self._launch_ids)}"
+            msg.workspace_path, 0, msg.thread_ts, -1, launch_id=f"L{next(self._launch_ids)}",
+            routed=msg.route is not None
         )
         self._active_by_workspace[msg.workspace_path] = active
         return active
@@ -181,9 +190,12 @@ class SessionManager:
         prompt: str,
         model_override: str | None = None,
         thread_context: str | None = None,
+        route: Route | None = None,
     ) -> None:
+        if self._config.policy_path and not route:
+            raise ValueError("A verified CLI route is required.")
         msg = QueuedMessage(
-            workspace_path, channel_id, thread_ts, message_ts, prompt, model_override, thread_context
+            workspace_path, channel_id, thread_ts, message_ts, prompt, model_override, thread_context, route
         )
         with self._lock:
             if self._shutdown:
@@ -205,7 +217,108 @@ class SessionManager:
                 thread_ts=thread_ts,
             )
 
+    def _run_routed(self, active: ActiveProcess, msg: QueuedMessage) -> None:
+        """Keep the route captured at admission, but load missing turns only after dequeue."""
+        route = msg.route
+        assert route
+        scope = route.project.scope
+        profile = route.profile
+        channel, thread, ts = msg.channel_id, msg.thread_ts, msg.message_ts
+
+        def authorized() -> bool:
+            if active.cancelled or self._shutdown:
+                return False
+            try:
+                return self._slack.local_channel(channel, route.project.team)
+            except Exception:
+                self._logger("Channel verification unavailable.")
+                return False
+
+        def post(text: str) -> None:
+            # A channel may become shared while an agent runs or a message waits.
+            if authorized() and not active.cancelled:
+                self._slack.post_message(channel, text, thread_ts=thread)
+
+        streamed = 0
+
+        def assistant(text: str) -> None:
+            nonlocal streamed
+            # The Slack transport uses plain text. Neutralize mentions and link markup too.
+            safe = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            for chunk in _split_for_slack(safe, self._config.post_chunk_size):
+                post(chunk)
+            streamed += 1
+
+        def started(pid: int) -> None:
+            if not authorized():
+                raise Unavailable("Channel verification failed before prompt delivery.")
+            with self._lock:
+                if active.cancelled or self._shutdown:
+                    raise Unavailable("Cancelled.")
+                self._db.checkout_native(scope, thread, profile.name, native)
+                active.pid = pid
+                self._db.set_session_running(active.session_id, msg.workspace_path, pid)
+            self._slack.remove_reaction(channel, ts, "eyes")
+            self._slack.remove_reaction(channel, ts, "clock1")
+            self._slack.add_reaction(channel, ts, "hourglass_flowing_sand")
+
+        try:
+            if not authorized():
+                self._logger("Turn withheld. Check channel access locally.")
+                return
+            with self._lock:
+                if active.cancelled or self._shutdown:
+                    return
+                if not route.project.mapped(self._db.get_project_by_channel_id(channel)):
+                    raise Unavailable("Project mapping changed. Review locally.")
+                row = self._db.get_session(channel, thread)
+                if row is None:
+                    row = self._db.get_or_create_session(msg.workspace_path, channel, thread, "")
+                if row["workspace_path"] != msg.workspace_path:
+                    raise Unavailable("Thread binding changed. Start a new thread.")
+                active.session_id = int(row["id"])
+                native, history = self._db.begin_turn(scope, thread, profile.name)
+            result = self.providers.run(
+                route, thread, native, history, msg.prompt, msg.model_override or "auto",
+                self._config.session_timeout_seconds, self._config.keepalive_seconds,
+                started, lambda: post(KEEPALIVE_MESSAGE), on_assistant=assistant,
+            )
+            with self._lock:
+                if active.cancelled or self._shutdown:
+                    return
+                if result.status == "completed":
+                    self._db.finish_turn(scope, thread, profile.name, result.native_id, msg.prompt,
+                                         "\n\n".join(result.assistant_messages), active.session_id,
+                                         profile.cli == "cursor")
+                    _store_token_usage(self._db, active.session_id, result)
+                self._db.mark_session_status(active.session_id, result.status)
+            if result.status == "completed":
+                for message in result.assistant_messages[streamed:]:
+                    assistant(message)
+                post(AGENT_OUTPUT_COMPLETED_MARKER)
+                self._slack.add_reaction(channel, ts, "white_check_mark")
+            else:
+                post("Agent timed out. Check the project locally.")
+        except Exception as exc:
+            with self._lock:
+                if active.cancelled or self._shutdown:
+                    return
+                if active.session_id:
+                    self._db.mark_session_status(active.session_id, "failed")
+            self._logger(f"{profile.cli} turn failed ({type(exc).__name__})")
+            post(str(exc) if isinstance(exc, Unavailable) else "Agent failed. Check local setup.")
+        finally:
+            self._finish(active)
+            for emoji in ("eyes", "clock1", "hourglass_flowing_sand"):
+                try:
+                    self._slack.remove_reaction(channel, ts, emoji)
+                except Exception:
+                    self._logger("Reaction cleanup failed.")
+
     def _launch(self, active: ActiveProcess, msg: QueuedMessage) -> None:
+        if msg.route is not None:
+            threading.Thread(target=self._run_routed, args=(active, msg), daemon=True).start()
+            return
         try:
             with self._lock:
                 if active.cancelled or self._shutdown:
